@@ -361,6 +361,48 @@ def onepassword_set(
         sys.exit(1)
 
 
+@onepassword.group("token")
+def onepassword_token() -> None:
+    """Store a 1Password service-account token so `op` runs without app popups."""
+
+
+@onepassword_token.command("set")
+def onepassword_token_set() -> None:
+    """Save a service-account token (hidden prompt) in the OS keystore."""
+    from locke.keystore import set_credential
+    from locke.onepassword import SERVICE_ACCOUNT_KEYSTORE_NAME
+
+    token = click.prompt("Service-account token", hide_input=True).strip()
+    if not token.startswith("ops_"):
+        raise click.UsageError("a 1Password service-account token starts with 'ops_'")
+    set_credential(SERVICE_ACCOUNT_KEYSTORE_NAME, token)
+    click.echo(f"Stored as {SERVICE_ACCOUNT_KEYSTORE_NAME} in the OS keystore.", err=True)
+
+
+@onepassword_token.command("status")
+def onepassword_token_status() -> None:
+    """Report whether a service-account token is stored for non-interactive use."""
+    from locke.onepassword import stored_service_account_token
+
+    if stored_service_account_token():
+        click.echo("service-account token stored in the OS keystore")
+    else:
+        click.echo(
+            "no service-account token; non-interactive callers use the "
+            "'locke onepassword authorize' session or desktop-app approvals"
+        )
+
+
+@onepassword_token.command("clear")
+def onepassword_token_clear() -> None:
+    """Remove the stored service-account token."""
+    from locke.keystore import delete_credential
+    from locke.onepassword import SERVICE_ACCOUNT_KEYSTORE_NAME
+
+    delete_credential(SERVICE_ACCOUNT_KEYSTORE_NAME)
+    click.echo("Removed.", err=True)
+
+
 @cli.group()
 def openbao() -> None:
     """Manage OpenBao KV secrets."""

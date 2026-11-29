@@ -456,3 +456,66 @@ def test_module_level_pair_writer_forwards_otp(monkeypatch):
     set_onepassword_secret_pair("path", "user", "secret", otp=_OTP_URL)
 
     client.set_secret_pair.assert_called_once_with("path", "user", "secret", otp=_OTP_URL)
+
+
+def _non_interactive(monkeypatch):
+    monkeypatch.setattr("locke.onepassword.sys.stdin", SimpleNamespace(isatty=lambda: False))
+    for name in list(__import__("os").environ):
+        if name.startswith("OP_SESSION") or name in {"OP_SERVICE_ACCOUNT_TOKEN"}:
+            monkeypatch.delenv(name, raising=False)
+
+
+def test_reads_never_inherit_stdin(monkeypatch):
+    calls = _install_op(monkeypatch, [_result([])])
+    OnePasswordClient("account.example", "Mail").check()
+    assert calls[0][1]["stdin"] is subprocess.DEVNULL
+    assert "input" not in calls[0][1]
+
+
+def test_stored_service_account_token_used_without_cached_session(monkeypatch):
+    _non_interactive(monkeypatch)
+    monkeypatch.setattr("locke.onepassword.stored_service_account_token", lambda: "ops_test")
+    calls = _install_op(monkeypatch, [_result([])])
+    OnePasswordClient("account.example", "Mail").check()
+    command, kwargs = calls[0]
+    assert "--account" not in command
+    assert kwargs["env"]["OP_SERVICE_ACCOUNT_TOKEN"] == "ops_test"
+    assert "ops_test" not in " ".join(command)
+
+
+def test_cached_session_wins_over_service_account(monkeypatch):
+    _non_interactive(monkeypatch)
+    monkeypatch.setattr(OnePasswordClient, "_stored_session_token", lambda self: "sess")
+    monkeypatch.setattr("locke.onepassword.stored_service_account_token", lambda: "ops_test")
+    calls = _install_op(monkeypatch, [_result([])])
+    OnePasswordClient("account.example", "Mail").check()
+    command, kwargs = calls[0]
+    assert kwargs["env"]["OP_SESSION"] == "sess"
+    assert "OP_SERVICE_ACCOUNT_TOKEN" not in kwargs["env"]
+    assert "--account" in command
+
+
+def test_connect_reuses_client_and_listing_across_calls(monkeypatch):
+    monkeypatch.setenv("LOCKE_ONEPASSWORD_ACCOUNT", "account.example")
+    monkeypatch.setenv("LOCKE_ONEPASSWORD_VAULT", "Mail")
+    path = "obachan/prod/users/user@example.com"
+    calls = _install_op(monkeypatch, [_result([]), _result({"id": "item-1"})])
+
+    assert OnePasswordClient.connect() is OnePasswordClient.connect()
+    assert OnePasswordClient.connect().check_path(path) is False
+    assert OnePasswordClient.connect().set_secret_pair(path, "user", "pw") == "created"
+
+    # The preflight listing is reused by the write: one list + one create.
+    assert [c[0][1:3] for c in calls] == [["item", "list"], ["item", "create"]]
+
+
+def test_write_invalidates_cached_listing(monkeypatch):
+    path = "obachan/prod/users/user@example.com"
+    calls = _install_op(
+        monkeypatch,
+        [_result([]), _result({"id": "item-1"}), _result([{"id": "item-1", "title": path}])],
+    )
+    client = OnePasswordClient("account.example", "Mail")
+    client.set_secret(path, "pw")
+    assert client.check_path(path) is True
+    assert [c[0][1:3] for c in calls] == [["item", "list"], ["item", "create"], ["item", "list"]]

@@ -119,3 +119,25 @@ def test_onepassword_forget_session_uses_explicit_account_scope():
     assert result.exit_code == 0, result.output
     connect.assert_called_once_with(account="other.1password.com", vault="Mail")
     client.forget_session.assert_called_once_with()
+
+
+def test_token_status_without_token():
+    from click.testing import CliRunner
+
+    from locke.cli.main import cli
+
+    result = CliRunner().invoke(cli, ["onepassword", "token", "status"])
+    assert result.exit_code == 0
+    assert "no service-account token" in result.output
+
+
+def test_token_set_rejects_non_service_account_value(monkeypatch):
+    from click.testing import CliRunner
+
+    from locke.cli.main import cli
+
+    stored = []
+    monkeypatch.setattr("locke.keystore.set_credential", lambda n, v: stored.append(n))
+    result = CliRunner().invoke(cli, ["onepassword", "token", "set"], input="not-a-token\n")
+    assert result.exit_code != 0
+    assert stored == []
