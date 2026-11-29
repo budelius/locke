@@ -8,6 +8,18 @@ in process arguments or shell history.
 Each Locke path maps to the exact title of one Login item in an explicitly
 configured 1Password account and vault.  Duplicate exact titles fail closed;
 Locke never updates an arbitrary match.
+
+Authentication for non-interactive callers (agents, child processes):
+
+1. Ambient ``OP_SERVICE_ACCOUNT_TOKEN`` / ``OP_SESSION*`` / Connect variables.
+2. A session cached by ``locke onepassword authorize`` (expires after
+   1Password's idle timeout).
+3. A service-account token stored by ``locke onepassword token set``; it does
+   not expire with the desktop session and never triggers app popups.
+4. Otherwise the desktop-app integration, which asks for approval once per
+   ``op`` process. To keep those prompts rare the client caches vault
+   listings briefly, reuses one client per account/vault in a process, and
+   never lets ``op`` inherit the caller's stdin.
 """
 
 from __future__ import annotations
@@ -18,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
@@ -35,6 +48,9 @@ _SETTINGS_SECTION_LABEL = "Connection settings"
 _MANAGED_TAG = "locke-managed"
 _FIELD_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_. -]{0,63}$")
 _SESSION_CREDENTIAL_PREFIX = "LOCKE_ONEPASSWORD_SESSION_"
+SERVICE_ACCOUNT_KEYSTORE_NAME = "LOCKE_ONEPASSWORD_SERVICE_ACCOUNT_TOKEN"
+_LIST_CACHE_TTL = 60.0  # seconds; writes invalidate immediately
+_CLIENTS: dict[tuple[str, str], OnePasswordClient] = {}
 _OP_FIXED_AUTH_VARS = frozenset(
     {
         "OP_CONNECT_HOST",
@@ -72,6 +88,16 @@ def _without_op_auth(environment: dict[str, str]) -> dict[str, str]:
     return clean
 
 
+def stored_service_account_token() -> str | None:
+    """Return a service-account token saved by ``locke onepassword token set``."""
+    try:
+        from locke.keystore import get_credential
+
+        return get_credential(SERVICE_ACCOUNT_KEYSTORE_NAME) or None
+    except Exception:  # noqa: BLE001 -- unavailable/denied keystore: fall back, never leak text
+        return None
+
+
 @dataclass(frozen=True)
 class OnePasswordItem:
     """Decrypted fields from one Locke-managed 1Password Login item."""
@@ -93,6 +119,8 @@ class OnePasswordClient:
             raise ValueError("1Password vault must not be empty")
         self.account = account
         self.vault = vault
+        self._rows: list[dict[str, Any]] | None = None
+        self._rows_at = 0.0
 
     @staticmethod
     def _connection_setting(var_name: str) -> str | None:
@@ -131,7 +159,11 @@ class OnePasswordClient:
                 f"missing {', '.join(missing)}; set environment variables or Locke settings "
                 f"({settings})",
             )
-        return cls(str(resolved_account), str(resolved_vault))
+        key = (str(resolved_account), str(resolved_vault))
+        client = _CLIENTS.get(key)
+        if client is None:
+            client = _CLIENTS[key] = cls(*key)
+        return client
 
     @property
     def _session_credential(self) -> str:
@@ -181,6 +213,10 @@ class OnePasswordClient:
         if cached:
             environment["OP_SESSION"] = cached
             return environment, "keystore"
+        service_token = stored_service_account_token()
+        if service_token:
+            environment["OP_SERVICE_ACCOUNT_TOKEN"] = service_token
+            return environment, "service-account"
         return environment, "none"
 
     def _run_json(
@@ -196,15 +232,23 @@ class OnePasswordClient:
         if not executable:
             raise OnePasswordError(operation, "the official 'op' CLI is not installed")
 
-        command = [executable, *args, "--account", self.account, "--format=json"]
-        stdin = None
-        if stdin_payload is not None:
-            stdin = json.dumps(stdin_payload, separators=(",", ":")) + "\n"
         environment, auth_source = self._op_environment(session_token=session_token)
+        if auth_source == "service-account":
+            # A service account is bound to its own account; --account is rejected.
+            command = [executable, *args, "--format=json"]
+        else:
+            command = [executable, *args, "--account", self.account, "--format=json"]
+        stdin_kwargs: dict[str, Any]
+        if stdin_payload is not None:
+            stdin_kwargs = {"input": json.dumps(stdin_payload, separators=(",", ":")) + "\n"}
+        else:
+            # Never inherit the caller's stdin: `op` reads templates from a
+            # non-TTY stdin and blocks forever on an open, empty pipe.
+            stdin_kwargs = {"stdin": subprocess.DEVNULL}
         try:
             result = subprocess.run(
                 command,
-                input=stdin,
+                **stdin_kwargs,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -225,6 +269,11 @@ class OnePasswordClient:
                     "the cached session was refused or has expired; run "
                     "'locke onepassword authorize' in an interactive terminal"
                 )
+            elif auth_source == "service-account":
+                detail = (
+                    "the stored service-account token was refused; replace it with "
+                    "'locke onepassword token set'"
+                )
             elif auth_source == "none":
                 detail = (
                     "no reusable session is available; run "
@@ -242,7 +291,16 @@ class OnePasswordClient:
         self,
         *,
         session_token: str | None = None,
+        fresh: bool = False,
     ) -> list[dict[str, Any]]:
+        cacheable = session_token is None
+        if (
+            cacheable
+            and not fresh
+            and self._rows is not None
+            and time.monotonic() - self._rows_at < _LIST_CACHE_TTL
+        ):
+            return self._rows
         rows = self._run_json(
             "list items",
             ["item", "list", "--vault", self.vault, "--categories", "Login"],
@@ -250,11 +308,16 @@ class OnePasswordClient:
         )
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise OnePasswordError("list items", "the op CLI returned an invalid item list")
+        if cacheable:
+            self._rows, self._rows_at = rows, time.monotonic()
         return rows
+
+    def _invalidate(self) -> None:
+        self._rows = None
 
     def check(self) -> None:
         """Prove the configured account/vault is readable without revealing items."""
-        self._list_login_items()
+        self._list_login_items(fresh=True)
 
     def check_path(self, path: str) -> bool:
         """Preflight account/vault access and exact-title uniqueness."""
@@ -528,19 +591,22 @@ class OnePasswordClient:
             otp=otp,
         )
         item_id = self._find_item_id(path)
-        if item_id is None:
+        try:
+            if item_id is None:
+                self._run_json(
+                    "create item",
+                    ["item", "create", "--vault", self.vault, "-"],
+                    stdin_payload=payload,
+                )
+                return "created"
             self._run_json(
-                "create item",
-                ["item", "create", "--vault", self.vault, "-"],
+                "edit item",
+                ["item", "edit", item_id, "--vault", self.vault],
                 stdin_payload=payload,
             )
-            return "created"
-        self._run_json(
-            "edit item",
-            ["item", "edit", item_id, "--vault", self.vault],
-            stdin_payload=payload,
-        )
-        return "updated"
+            return "updated"
+        finally:
+            self._invalidate()
 
     def set_secret_pair(
         self,
