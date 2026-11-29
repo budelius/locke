@@ -24,6 +24,17 @@ def isolated_user_settings(monkeypatch, tmp_path_factory):
     settings.clear_cache()
 
 
+@pytest.fixture(autouse=True)
+def isolated_onepassword(monkeypatch):
+    """Never read a real 1Password service-account token or reuse cached clients."""
+    from locke import onepassword
+
+    monkeypatch.setattr(onepassword, "stored_service_account_token", lambda: None)
+    onepassword._CLIENTS.clear()
+    yield
+    onepassword._CLIENTS.clear()
+
+
 @pytest.fixture
 def test_vectors_dir() -> Path:
     return TEST_VECTORS_DIR
