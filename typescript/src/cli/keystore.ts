@@ -23,6 +23,22 @@ import {
   KeystoreUnavailableError,
 } from "../errors.js";
 
+/** Read the first line of stdin (CR/LF stripped). Resolves "" on empty input. */
+function readStdinLine(): Promise<string> {
+  return new Promise((resolve) => {
+    const rl = createInterface({ input: process.stdin });
+    let done = false;
+    const finish = (line: string) => {
+      if (done) return;
+      done = true;
+      rl.close();
+      resolve(line.replace(/\r$/, ""));
+    };
+    rl.once("line", finish);
+    rl.once("close", () => finish(""));
+  });
+}
+
 /** Prompt for a value without echoing it to the terminal. */
 function promptHidden(label: string): Promise<string> {
   return new Promise((resolve) => {
@@ -86,12 +102,25 @@ export function buildKeystoreCommand(): Command {
     .argument("<name>")
     .option("--value <value>", "Credential value")
     .option("--prompt", "Prompt for value (no echo)")
-    .action(async (name: string, opts: { value?: string; prompt?: boolean }) => {
+    .option("--stdin", "Read the value from the first line of stdin (for scripts and pipes)")
+    .action(async (name: string, opts: { value?: string; prompt?: boolean; stdin?: boolean }) => {
       let value = opts.value;
+      if ([value !== undefined, !!opts.prompt, !!opts.stdin].filter(Boolean).length > 1) {
+        process.stderr.write("Error: Use only one of --value, --prompt or --stdin\n");
+        process.exitCode = 1;
+        return;
+      }
       if (opts.prompt) {
         value = await promptHidden(`Enter value for '${name}'`);
+      } else if (opts.stdin) {
+        value = await readStdinLine();
+        if (!value) {
+          process.stderr.write("Error: No value on stdin\n");
+          process.exitCode = 1;
+          return;
+        }
       } else if (value === undefined) {
-        process.stderr.write("Error: Provide --value or --prompt\n");
+        process.stderr.write("Error: Provide --value, --prompt or --stdin\n");
         process.exitCode = 1;
         return;
       }

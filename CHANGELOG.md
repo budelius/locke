@@ -7,6 +7,10 @@ across the Python, TypeScript, and Rust packages.
 
 ### Added
 
+- `locke keystore set NAME --stdin` reads the value from the first line of stdin,
+  so scripts can store a secret without putting it in the process arguments
+  (`--value`) or needing a console (`--prompt`; Windows `getpass` reads the
+  console, not a pipe). `--value`, `--prompt` and `--stdin` are mutually exclusive.
 - Python 1Password Login writes accept an optional `otp` (`otpauth://totp/` URL),
   stored as a native one-time-password field so 1Password generates codes. Every
   write replaces all fields, so callers must pass `otp` on each write to keep it.
