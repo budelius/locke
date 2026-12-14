@@ -48,12 +48,30 @@ def keystore_get(name: str) -> None:
 @click.argument("name")
 @click.option("--value", default=None, help="Credential value")
 @click.option("--prompt", "use_prompt", is_flag=True, help="Prompt for value (no echo)")
-def keystore_set(name: str, value: str | None, use_prompt: bool) -> None:
-    """Write a credential to the OS keystore."""
+@click.option(
+    "--stdin",
+    "use_stdin",
+    is_flag=True,
+    help="Read the value from the first line of stdin (for scripts and pipes)",
+)
+def keystore_set(name: str, value: str | None, use_prompt: bool, use_stdin: bool) -> None:
+    """Write a credential to the OS keystore.
+
+    Prefer --prompt (interactive) or --stdin (scripts): --value puts the secret
+    into the process arguments and shell history.
+    """
+    if sum([value is not None, use_prompt, use_stdin]) > 1:
+        click.echo("Error: Use only one of --value, --prompt or --stdin", err=True)
+        sys.exit(1)
     if use_prompt:
         value = click.prompt(f"Enter value for '{name}'", hide_input=True)
+    elif use_stdin:
+        value = click.get_text_stream("stdin").readline().rstrip("\r\n")
+        if not value:
+            click.echo("Error: No value on stdin", err=True)
+            sys.exit(1)
     elif value is None:
-        click.echo("Error: Provide --value or --prompt", err=True)
+        click.echo("Error: Provide --value, --prompt or --stdin", err=True)
         sys.exit(1)
 
     try:
