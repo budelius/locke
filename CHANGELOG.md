@@ -7,6 +7,17 @@ across the Python, TypeScript, and Rust packages.
 
 ### Added
 
+- `locke onepassword service-account create NAME --vault VAULT[:PERMS]` creates a
+  1Password service account (as the signed-in person, never with a stored
+  token) and stores its token straight in the OS keystore entry that Locke
+  already uses for non-interactive `op` calls, without printing it.
+  `--expires-in`, `--keystore-name`, `--backup-vault` (save the one-time token
+  as a 1Password item) and `--replace` are supported.
+- `locke openbao token set|status|clear --profile NAME` keeps a profile's
+  OpenBao token in its `token_keystore` entry. `set` reads it from a 1Password
+  item (`--from-onepassword`, any category and field), stdin or a hidden prompt,
+  and verifies it with `auth/token/lookup-self` before saving; `status` shows
+  display name, policies and expiry, never the token.
 - Python OpenBao: `--via-ssh HOST` / `LOCKE_OPENBAO_VIA_SSH` reaches servers that
   are only reachable through an SSH bastion without TCP forwarding. Each request
   runs as `curl` on the bastion; the request, token included, travels as a curl

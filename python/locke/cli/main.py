@@ -637,6 +637,225 @@ def openbao_set(
         sys.exit(1)
 
 
+@onepassword.group("service-account")
+def onepassword_service_account() -> None:
+    """Create 1Password service accounts for non-interactive Locke use."""
+
+
+@onepassword_service_account.command("create")
+@click.argument("name")
+@click.option(
+    "--vault",
+    "vaults",
+    multiple=True,
+    metavar="VAULT[:PERMS]",
+    help="Vault to grant, e.g. Ops or Ops:read_items,write_items (repeatable; "
+    "default permission read_items)",
+)
+@click.option("--expires-in", default=None, help="Expiry such as 90d or 2160h (default: never)")
+@click.option("--account", default=None, help="1Password account (sign-in address or ID)")
+@click.option(
+    "--can-create-vaults", is_flag=True, default=False, help="Allow creating new vaults"
+)
+@click.option(
+    "--keystore-name",
+    default=None,
+    help="OS keystore entry for the token (default: the one "
+    "'locke onepassword token' uses, so Locke picks it up automatically)",
+)
+@click.option(
+    "--backup-vault",
+    default=None,
+    help="Also save the token as a Login item in this vault (recommended: "
+    "1Password shows the token only once)",
+)
+@click.option(
+    "--replace", is_flag=True, default=False, help="Overwrite an existing stored token"
+)
+def onepassword_service_account_create(
+    name: str,
+    vaults: tuple[str, ...],
+    expires_in: str | None,
+    account: str | None,
+    can_create_vaults: bool,
+    keystore_name: str | None,
+    backup_vault: str | None,
+    replace: bool,
+) -> None:
+    """Create service account NAME and store its token without showing it.
+
+    Needs an interactive 1Password approval from an account owner or
+    administrator, and a 1Password Teams or Business account. The token goes
+    straight into the OS keystore (Windows Credential Manager, macOS
+    Keychain, Secret Service) and is never printed.
+
+    Locke uses a stored service-account token for every non-interactive `op`
+    call, so it can then read only the vaults granted here. Keep the grant
+    narrow, prefer read_items, and set --expires-in.
+    """
+    from locke.keystore import get_credential, set_credential
+    from locke.onepassword import (
+        SERVICE_ACCOUNT_KEYSTORE_NAME,
+        create_service_account,
+        parse_vault_grant,
+    )
+
+    entry = keystore_name or SERVICE_ACCOUNT_KEYSTORE_NAME
+    try:
+        grants = [parse_vault_grant(v) for v in vaults]
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if get_credential(entry) and not replace:
+        raise click.UsageError(
+            f"OS keystore entry {entry} already holds a token; pass --replace "
+            "(the old service account keeps working until you delete it in 1Password)"
+        )
+    try:
+        token = create_service_account(
+            name,
+            grants,
+            account=account,
+            expires_in=expires_in,
+            can_create_vaults=can_create_vaults,
+        )
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+
+    set_credential(entry, token)
+    click.echo(f"Created service account '{name}'.", err=True)
+    for grant in grants:
+        click.echo(f"  vault {grant}", err=True)
+    click.echo(f"  expires: {expires_in or 'never'}", err=True)
+    click.echo(f"Token stored as {entry} in the OS keystore (not shown).", err=True)
+
+    if backup_vault:
+        try:
+            from locke.onepassword import OnePasswordClient
+
+            title = f"1Password service account: {name}"
+            client = OnePasswordClient.connect(account=account, vault=backup_vault)
+            client.set_secret(title, token, tags=["locke-service-account"])
+            click.echo(f"Backup saved in vault '{backup_vault}' as '{title}'.", err=True)
+        except Exception as exc:
+            click.echo(
+                f"Warning: backup to vault '{backup_vault}' failed ({exc}); the token "
+                f"exists only in the OS keystore entry {entry} now.",
+                err=True,
+            )
+            sys.exit(2)
+
+
+@openbao.group("token")
+def openbao_token() -> None:
+    """Keep a profile's OpenBao token in the OS keystore."""
+
+
+def _print_token_info(info: dict[str, object]) -> None:
+    for key in ("display_name", "policies", "expire_time", "ttl", "renewable"):
+        if key in info:
+            value = info[key]
+            if isinstance(value, list):
+                value = ", ".join(str(v) for v in value)
+            click.echo(f"  {key}: {value}", err=True)
+
+
+@openbao_token.command("set")
+@click.option("--profile", required=True, help="Profile whose token_keystore entry is written")
+@click.option(
+    "--from-onepassword",
+    "op_item",
+    default=None,
+    metavar="ITEM",
+    help="Copy the token from this 1Password item instead of stdin",
+)
+@click.option("--op-vault", default=None, help="1Password vault of ITEM")
+@click.option("--op-account", default=None, help="1Password account of ITEM")
+@click.option("--op-field", default="password", show_default=True, help="Field of ITEM")
+@click.option(
+    "--no-verify",
+    is_flag=True,
+    default=False,
+    help="Store without checking the token against the server first",
+)
+def openbao_token_set(
+    profile: str,
+    op_item: str | None,
+    op_vault: str | None,
+    op_account: str | None,
+    op_field: str,
+    no_verify: bool,
+) -> None:
+    """Store PROFILE's token in the OS keystore without showing it.
+
+    The token comes from a 1Password item (--from-onepassword), from the first
+    line of stdin, or from a hidden prompt. Unless --no-verify is given it is
+    checked with auth/token/lookup-self first, so a wrong token is not saved.
+    """
+    from locke.keystore import set_credential
+    from locke.openbao import OpenBaoClient, profile_token_keystore
+
+    try:
+        entry = profile_token_keystore(profile)
+        if op_item:
+            from locke.onepassword import read_item_field
+
+            token = read_item_field(op_item, op_field, vault=op_vault, account=op_account)
+        elif sys.stdin.isatty():
+            token = click.prompt("OpenBao token", hide_input=True).strip()
+        else:
+            token = sys.stdin.readline().strip()
+        if not token:
+            raise click.UsageError("no token given")
+        info: dict[str, object] = {}
+        if not no_verify:
+            info = OpenBaoClient.from_profile(profile, token=token).lookup_self()
+        set_credential(entry, token)
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    click.echo(f"Stored the token for profile '{profile}' as {entry} in the OS keystore.", err=True)
+    _print_token_info(info)
+
+
+@openbao_token.command("status")
+@click.option("--profile", required=True, help="Profile to check")
+def openbao_token_status(profile: str) -> None:
+    """Show whether PROFILE's token is stored and what the server says about it."""
+    from locke.keystore import get_credential
+    from locke.openbao import OpenBaoClient, profile_token_keystore
+
+    try:
+        entry = profile_token_keystore(profile)
+        if not get_credential(entry):
+            click.echo(f"no token stored in {entry}", err=True)
+            sys.exit(1)
+        info = OpenBaoClient.from_profile(profile).lookup_self()
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    click.echo(f"token stored in {entry}; accepted by the server", err=True)
+    _print_token_info(info)
+
+
+@openbao_token.command("clear")
+@click.option("--profile", required=True, help="Profile whose stored token is removed")
+def openbao_token_clear(profile: str) -> None:
+    """Remove PROFILE's token from the OS keystore."""
+    from locke.keystore import delete_credential
+    from locke.openbao import profile_token_keystore
+
+    try:
+        entry = profile_token_keystore(profile)
+        delete_credential(entry)
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    click.echo(f"Removed {entry}.", err=True)
+
+
 def _register_optional_commands() -> None:
     """Register commands that may not exist yet (later phases)."""
     try:

@@ -654,3 +654,160 @@ def set_onepassword_secret_pair(
 ) -> str:
     """Create or update a structured Login item in the configured 1Password vault."""
     return OnePasswordClient.connect().set_secret_pair(path, username, password, **kwargs)
+
+
+# ── service accounts and single-field reads ─────────────────────────────────
+
+#: Permissions ``op service-account create --vault NAME:PERMS`` accepts.
+SERVICE_ACCOUNT_PERMISSIONS = frozenset({"read_items", "write_items", "share_items"})
+
+_SERVICE_ACCOUNT_TOKEN_RE = re.compile(r"ops_[A-Za-z0-9_\-.=+/]{20,}")
+
+
+def parse_vault_grant(spec: str) -> str:
+    """Validate ``VAULT[:perm,perm]`` and return it with explicit permissions.
+
+    Permissions default to ``read_items``; ``write_items`` and ``share_items``
+    require ``read_items`` and get it added.
+    """
+    name, _, perms_raw = spec.partition(":")
+    name = name.strip()
+    if not name:
+        raise ValueError(f"vault grant {spec!r} has no vault name")
+    perms = [p.strip() for p in perms_raw.split(",") if p.strip()] or ["read_items"]
+    unknown = sorted(set(perms) - SERVICE_ACCOUNT_PERMISSIONS)
+    if unknown:
+        allowed = ", ".join(sorted(SERVICE_ACCOUNT_PERMISSIONS))
+        raise ValueError(f"unknown permission(s) {', '.join(unknown)} (allowed: {allowed})")
+    if "read_items" not in perms:
+        perms.insert(0, "read_items")
+    return f"{name}:{','.join(dict.fromkeys(perms))}"
+
+
+def _human_op_environment() -> dict[str, str]:
+    """Environment for operations a person must authorize (no stored tokens)."""
+    return _without_op_auth(os.environ)
+
+
+def create_service_account(
+    name: str,
+    vault_grants: list[str],
+    *,
+    account: str | None = None,
+    expires_in: str | None = None,
+    can_create_vaults: bool = False,
+) -> str:
+    """Create a 1Password service account and return its token.
+
+    Runs ``op service-account create`` as the signed-in person (desktop-app
+    approval), never with a stored service-account token. 1Password shows the
+    token only once; callers must store it immediately and never print it.
+    Service accounts need a 1Password Teams or Business account, and cannot be
+    granted Personal/Private vaults.
+    """
+    if not name.strip():
+        raise ValueError("service account name must not be empty")
+    if not vault_grants and not can_create_vaults:
+        raise ValueError("grant at least one vault (--vault NAME[:perms])")
+    executable = shutil.which("op")
+    if not executable:
+        raise OnePasswordError("create service account", "the official 'op' CLI is not installed")
+
+    command = [executable, "service-account", "create", name]
+    for grant in vault_grants:
+        command += ["--vault", parse_vault_grant(grant)]
+    if expires_in:
+        command += ["--expires-in", expires_in]
+    if can_create_vaults:
+        command.append("--can-create-vaults")
+    if account:
+        command += ["--account", account]
+    command.append("--format=json")
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=180,
+            check=False,
+            env=_human_op_environment(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OnePasswordError("create service account", "the op CLI timed out") from exc
+    except OSError as exc:
+        raise OnePasswordError("create service account", "the op CLI could not be started") from exc
+
+    output = result.stdout or ""
+    token: str | None = None
+    try:
+        payload = json.loads(output)
+        if isinstance(payload, dict):
+            token = payload.get("token") or payload.get("service_account_token")
+    except json.JSONDecodeError:
+        pass
+    if not token:
+        match = _SERVICE_ACCOUNT_TOKEN_RE.search(output)
+        token = match.group(0) if match else None
+
+    if result.returncode != 0 or not token:
+        # stderr of a failed create carries no token (none was issued), and it
+        # explains plan limits or vault-permission problems, so surface it.
+        reason = (result.stderr or "").strip().splitlines()
+        detail = reason[-1][:300] if reason else f"the op CLI exited with status {result.returncode}"
+        if result.returncode == 0:
+            detail = "the op CLI did not return a service-account token"
+        raise OnePasswordError("create service account", detail)
+    return str(token)
+
+
+def read_item_field(
+    item: str,
+    field: str = "password",
+    *,
+    vault: str | None = None,
+    account: str | None = None,
+) -> str:
+    """Return one field of any 1Password item (any category), revealed.
+
+    Uses the same authentication sources as other Locke ``op`` calls. The
+    value is returned, never printed or logged.
+    """
+    executable = shutil.which("op")
+    if not executable:
+        raise OnePasswordError("read field", "the official 'op' CLI is not installed")
+    command = [executable, "item", "get", item, "--fields", f"label={field}", "--reveal"]
+    if vault:
+        command += ["--vault", vault]
+    environment = dict(os.environ)
+    if not _has_ambient_auth(environment) and not sys.stdin.isatty():
+        service_token = stored_service_account_token()
+        if service_token:
+            environment["OP_SERVICE_ACCOUNT_TOKEN"] = service_token
+            account = None  # a service account is bound to its own account
+    if account:
+        command += ["--account", account]
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+            check=False,
+            env=environment,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OnePasswordError("read field", "the op CLI timed out after 120 seconds") from exc
+    except OSError as exc:
+        raise OnePasswordError("read field", "the op CLI could not be started") from exc
+    value = (result.stdout or "").strip()
+    if result.returncode != 0 or not value:
+        raise OnePasswordError(
+            "read field",
+            f"could not read field '{field}' of item '{item}' "
+            f"(op exit {result.returncode}; is 1Password unlocked and the item/field name right?)",
+        )
+    return value
