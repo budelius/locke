@@ -405,46 +405,195 @@ def onepassword_token_clear() -> None:
 
 @cli.group()
 def openbao() -> None:
-    """Manage OpenBao KV secrets."""
+    """Manage OpenBao KV secrets.
+
+    Servers on a private network that is only reachable through an SSH bastion
+    work with --via-ssh HOST (or a profile with via_ssh): every request runs as
+    curl on that host, with the token passed on stdin, never on a command line.
+    """
+
+
+def _openbao_options(func):  # type: ignore[no-untyped-def]
+    """Connection options shared by every ``locke openbao`` command."""
+    options = [
+        click.option(
+            "--profile",
+            default=None,
+            help="Named profile from [openbao_profiles.<name>] in the settings file",
+        ),
+        click.option("--addr", default=None, help="Override OpenBao address"),
+        click.option(
+            "--token",
+            default=None,
+            help="Override OpenBao token (prefer --token-stdin: argv is visible "
+            "to other processes)",
+        ),
+        click.option(
+            "--token-stdin",
+            is_flag=True,
+            default=False,
+            help="Read the token from the first line of stdin",
+        ),
+        click.option("--mount", default=None, help="Override KV mount"),
+        click.option(
+            "--via-ssh",
+            default=None,
+            metavar="HOST",
+            help="Send requests from this SSH host (runs curl there)",
+        ),
+        click.option(
+            "--ca-file",
+            default=None,
+            help="CA bundle path on the --via-ssh host",
+        ),
+    ]
+    for option in reversed(options):
+        func = option(func)
+    return func
+
+
+def _openbao_client(
+    profile: str | None,
+    addr: str | None,
+    token: str | None,
+    token_stdin: bool,
+    mount: str | None,
+    via_ssh: str | None,
+    ca_file: str | None,
+):  # type: ignore[no-untyped-def]
+    """Build an OpenBao client from CLI options, a profile and the env."""
+    import dataclasses
+    import os
+
+    from locke.openbao import OpenBaoClient
+    from locke.transport import make_transport
+
+    if token_stdin:
+        token = sys.stdin.readline().strip()
+        if not token:
+            raise click.UsageError("--token-stdin given but stdin was empty")
+
+    if profile:
+        client = OpenBaoClient.from_profile(profile, token=token)
+    else:
+        if addr:
+            os.environ["LOCKE_OPENBAO_ADDR"] = addr
+        if token:
+            os.environ["LOCKE_OPENBAO_TOKEN"] = token
+        if mount:
+            os.environ["LOCKE_OPENBAO_MOUNT"] = mount
+        if via_ssh:
+            os.environ["LOCKE_OPENBAO_VIA_SSH"] = via_ssh
+        if ca_file:
+            os.environ["LOCKE_OPENBAO_CA_FILE"] = ca_file
+        return OpenBaoClient.connect()
+
+    changes: dict[str, object] = {}
+    if addr:
+        changes["addr"] = addr.rstrip("/")
+    if mount:
+        changes["mount"] = mount.strip("/")
+    if via_ssh or ca_file:
+        host = via_ssh or getattr(client.transport, "host", None)
+        if not host:
+            raise click.UsageError("--ca-file needs --via-ssh or a profile via_ssh")
+        changes["transport"] = make_transport(host, ca_file=ca_file)
+    return dataclasses.replace(client, **changes) if changes else client
 
 
 @openbao.command("get")
 @click.argument("path")
-@click.option("--addr", default=None, help="Override OpenBao address")
-@click.option("--token", default=None, help="Override OpenBao token")
-@click.option("--mount", default=None, help="Override KV mount")
+@_openbao_options
 @click.option(
     "--field",
-    type=click.Choice(["password", "username", "both"]),
     default="password",
-    help="Which field(s) of the entry to print (default: password/value)",
+    show_default=True,
+    help="Field to print: password (value or password), username, both "
+    "(username:password), or any other field name stored at PATH",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print every field at PATH as a JSON object",
 )
 def openbao_get(
-    path: str, addr: str | None, token: str | None, mount: str | None, field: str
+    path: str,
+    profile: str | None,
+    addr: str | None,
+    token: str | None,
+    token_stdin: bool,
+    mount: str | None,
+    via_ssh: str | None,
+    ca_file: str | None,
+    field: str,
+    as_json: bool,
 ) -> None:
     """Retrieve a secret from OpenBao KV by path."""
-    import os
-
-    if addr:
-        os.environ["LOCKE_OPENBAO_ADDR"] = addr
-    if token:
-        os.environ["LOCKE_OPENBAO_TOKEN"] = token
-    if mount:
-        os.environ["LOCKE_OPENBAO_MOUNT"] = mount
+    import json
 
     try:
-        if field == "password":
-            from locke.openbao import get_openbao_secret
-
-            click.echo(get_openbao_secret(path))
-        else:
-            from locke.openbao import get_openbao_secret_pair
-
-            pair = get_openbao_secret_pair(path)
+        client = _openbao_client(
+            profile, addr, token, token_stdin, mount, via_ssh, ca_file
+        )
+        if as_json:
+            click.echo(json.dumps(client.read_data(path), indent=2, sort_keys=True))
+        elif field == "password":
+            click.echo(client.get_secret(path))
+        elif field in {"username", "both"}:
+            pair = client.get_secret_pair(path)
             if field == "username":
                 click.echo(pair.username or "")
             else:
                 click.echo(f"{pair.username or ''}:{pair.password}")
+        else:
+            data = client.read_data(path)
+            if field not in data:
+                fields = ", ".join(sorted(data)) or "none"
+                raise click.ClickException(
+                    f"field '{field}' not found at {path} (fields: {fields})"
+                )
+            value = data[field]
+            click.echo(value if isinstance(value, str) else json.dumps(value))
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+
+
+@openbao.command("list")
+@click.argument("prefix", default="")
+@_openbao_options
+@click.option(
+    "--recursive",
+    "-r",
+    is_flag=True,
+    default=False,
+    help="Walk sub-folders and print full secret paths",
+)
+def openbao_list(
+    prefix: str,
+    profile: str | None,
+    addr: str | None,
+    token: str | None,
+    token_stdin: bool,
+    mount: str | None,
+    via_ssh: str | None,
+    ca_file: str | None,
+    recursive: bool,
+) -> None:
+    """List keys under PREFIX (folders end with '/'). Prints names only."""
+    try:
+        client = _openbao_client(
+            profile, addr, token, token_stdin, mount, via_ssh, ca_file
+        )
+        keys = client.list_paths(prefix) if recursive else client.list_keys(prefix)
+        for key in keys:
+            click.echo(key)
+    except click.ClickException:
+        raise
     except Exception as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
@@ -452,43 +601,37 @@ def openbao_get(
 
 @openbao.command("set")
 @click.argument("path")
-@click.option("--addr", default=None, help="Override OpenBao address")
-@click.option("--token", default=None, help="Override OpenBao token")
-@click.option("--mount", default=None, help="Override KV mount")
+@_openbao_options
 @click.option("--username", default=None, help="Username field of the entry")
 @click.option("--password", default=None, help="Password/value field")
 def openbao_set(
     path: str,
+    profile: str | None,
     addr: str | None,
     token: str | None,
+    token_stdin: bool,
     mount: str | None,
+    via_ssh: str | None,
+    ca_file: str | None,
     username: str | None,
     password: str | None,
 ) -> None:
     """Create or update an OpenBao KV secret."""
-    import os
-
-    if addr:
-        os.environ["LOCKE_OPENBAO_ADDR"] = addr
-    if token:
-        os.environ["LOCKE_OPENBAO_TOKEN"] = token
-    if mount:
-        os.environ["LOCKE_OPENBAO_MOUNT"] = mount
-    if password is None:
-        password = click.prompt(
-            "Password", hide_input=True, default="", show_default=False
-        )
-
     try:
+        client = _openbao_client(
+            profile, addr, token, token_stdin, mount, via_ssh, ca_file
+        )
+        if password is None:
+            password = click.prompt(
+                "Password", hide_input=True, default="", show_default=False
+            )
         if username is not None:
-            from locke.openbao import set_openbao_secret_pair
-
-            action = set_openbao_secret_pair(path, username, password)
+            action = client.set_secret_pair(path, username, password)
         else:
-            from locke.openbao import set_openbao_secret
-
-            action = set_openbao_secret(path, password)
+            action = client.set_secret(path, password)
         click.echo(f"{action}: {path}", err=True)
+    except click.ClickException:
+        raise
     except Exception as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)

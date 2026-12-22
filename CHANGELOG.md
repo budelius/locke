@@ -7,6 +7,18 @@ across the Python, TypeScript, and Rust packages.
 
 ### Added
 
+- Python OpenBao: `--via-ssh HOST` / `LOCKE_OPENBAO_VIA_SSH` reaches servers that
+  are only reachable through an SSH bastion without TCP forwarding. Each request
+  runs as `curl` on the bastion; the request, token included, travels as a curl
+  config on stdin and never appears on a command line. New `locke.transport`
+  module (`SshCurlTransport`, `HttpxTransport`) for reuse by other clients.
+- Python OpenBao profiles: `[openbao_profiles.<name>]` in the user settings
+  file (addr, mount, kv_version, via_ssh, ca_file, token_keystore), selected with
+  `--profile` or `LOCKE_OPENBAO_PROFILE`. `locke config set` preserves tables.
+- `locke openbao get --field NAME` prints any stored field, `--json` prints all
+  fields; new `locke openbao list [PREFIX] [-r]`; `--token-stdin` on every
+  `locke openbao` command.
+
 - `locke keystore set NAME --stdin` reads the value from the first line of stdin,
   so scripts can store a secret without putting it in the process arguments
   (`--value`) or needing a console (`--prompt`; Windows `getpass` reads the
@@ -36,6 +48,8 @@ across the Python, TypeScript, and Rust packages.
 
 ### Changed
 
+- OpenBao listing uses `GET ?list=true` instead of the `LIST` verb, which some
+  ingresses and proxies reject with HTTP 400.
 - `LOCKE_VAULT_URL` / `LOCKE_VAULT_USERNAME` now resolve as **environment
   variable > `./.env` (development and staging only) > the user-level settings
   file**. The new step is a fallback only, so existing setups are unaffected.

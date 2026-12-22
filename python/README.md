@@ -156,6 +156,8 @@ locke.set_openbao_secret("myproject/staging/api_key", "new-value")
 Connects via `LOCKE_OPENBAO_ADDR`/`OPENBAO_ADDR`/`VAULT_ADDR` and
 `LOCKE_OPENBAO_TOKEN`/`OPENBAO_TOKEN`/`VAULT_TOKEN`. See
 `locke/openbao.py` for the full env var list (mount, KV version).
+Servers reachable only through an SSH bastion work with `--via-ssh HOST`, and
+named profiles live in `[openbao_profiles.<name>]`; see the top-level README.
 
 ## Vault placeholders
 
