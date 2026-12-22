@@ -179,6 +179,47 @@ def load_settings() -> dict[str, str]:
     return settings
 
 
+def load_table(name: str) -> dict[str, dict[str, Any]]:
+    """Return the sub-tables of ``[name.*]`` from the settings file.
+
+    Used for named, structured settings such as ``[openbao_profiles.<name>]``.
+    Secret-looking keys are dropped with a warning, exactly like top-level
+    keys. A missing file, section or malformed file yields ``{}``.
+    """
+    path = settings_path()
+    try:
+        with open(path, "rb") as handle:
+            raw = tomllib.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        logger.warning("Locke settings file %s could not be read: %s", path, exc)
+        return {}
+
+    section = raw.get(name)
+    if not isinstance(section, dict):
+        return {}
+    tables: dict[str, dict[str, Any]] = {}
+    for entry, values in section.items():
+        if not isinstance(values, dict):
+            continue
+        clean: dict[str, Any] = {}
+        for key, value in values.items():
+            if key in _SECRET_KEYS:
+                logger.warning(
+                    "Ignoring '%s' in [%s.%s] of %s: the settings file is "
+                    "plaintext and must not hold secrets.",
+                    key,
+                    name,
+                    entry,
+                    path,
+                )
+                continue
+            clean[key] = value
+        tables[entry] = clean
+    return tables
+
+
 def get_setting(var_name: str) -> str | None:
     """Resolve a connection setting by its environment-variable name.
 
@@ -212,6 +253,47 @@ def _toml_string(value: str) -> str:
         .replace("\r", "\\r")
     )
     return f'"{escaped}"'
+
+
+def _raw_settings(path: Path) -> dict[str, Any]:
+    try:
+        with open(path, "rb") as handle:
+            return tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return str(value)
+    if isinstance(value, str):
+        return _toml_string(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    raise ValueError(f"cannot preserve settings value of type {type(value).__name__}")
+
+
+def _toml_key(key: str) -> str:
+    bare = bool(key) and all(ch.isalnum() or ch in "-_" for ch in key)
+    return key if bare else _toml_string(key)
+
+
+def _emit_tables(raw: dict[str, Any], prefix: str = "") -> list[str]:
+    """Render every table in ``raw`` (recursively) as TOML lines."""
+    out: list[str] = []
+    for name, value in raw.items():
+        if not isinstance(value, dict):
+            continue
+        header = f"{prefix}.{_toml_key(name)}" if prefix else _toml_key(name)
+        scalars = {k: v for k, v in value.items() if not isinstance(v, dict)}
+        if scalars or not value:
+            out.append("")
+            out.append(f"[{header}]")
+            out.extend(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in scalars.items())
+        out.extend(_emit_tables(value, header))
+    return out
 
 
 def set_setting(key: str, value: str) -> Path:
@@ -251,6 +333,9 @@ def set_setting(key: str, value: str) -> Path:
         lines.append("")
         lines.append("# Preserved as written; not settings this Locke build knows.")
         lines.extend(f"{name} = {_toml_string(current[name])}" for name in unknown)
+    # Tables such as [openbao_profiles.<name>] are not flat string settings;
+    # carry them over in structure so `config set` never drops them.
+    lines.extend(_emit_tables(_raw_settings(path)))
     body = "\n".join(lines) + "\n"
 
     path.parent.mkdir(parents=True, exist_ok=True)

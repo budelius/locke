@@ -320,6 +320,51 @@ Connects using `LOCKE_OPENBAO_ADDR` / `OPENBAO_ADDR` / `VAULT_ADDR` and
 order), plus `LOCKE_OPENBAO_MOUNT` (default `secret`) and
 `LOCKE_OPENBAO_KV_VERSION` (`1` or `2`, default `2`).
 
+`locke openbao get --field NAME` prints any field stored at the path
+(`password`, `username` and `both` keep their meaning), `--json` prints every
+field, and `locke openbao list [PREFIX] [-r]` lists keys. Pass the token with
+`--token-stdin` rather than `--token`, which is visible in the process list.
+
+### Servers behind an SSH bastion
+
+Some OpenBao servers sit on a private network that is only reachable through
+an SSH bastion, and the bastion often refuses TCP forwarding (`ssh -W`, `-L`
+and `-D` fail with "administratively prohibited"). `--via-ssh HOST` (or
+`LOCKE_OPENBAO_VIA_SSH`) handles that case: every request runs as `curl` on
+the bastion over an SSH exec channel. The request, including the token, is
+sent as a curl config on stdin, so neither the local nor the remote command
+line ever contains it. The bastion needs `curl` and must trust the server's
+certificate (or pass `--ca-file` with a CA bundle path on the bastion).
+
+```bash
+op read "op://Ops/internal-bao/token" | \
+  locke openbao list app --addr https://bao.example.internal --mount kv \
+    --via-ssh bastion --token-stdin
+```
+
+### Profiles
+
+Named profiles in the user settings file keep per-server settings together.
+The token stays in the OS keystore; a `token` key in the file is ignored.
+
+```toml
+# ~/.config/locke/config.toml  (%APPDATA%\locke\config.toml on Windows)
+[openbao_profiles.internal]
+addr = "https://bao.example.internal"
+mount = "kv"
+via_ssh = "bastion"                    # optional
+ca_file = "/etc/ssl/certs/internal.pem" # optional, path on the bastion
+token_keystore = "INTERNAL_BAO_TOKEN"  # locke keystore set INTERNAL_BAO_TOKEN --stdin
+```
+
+```bash
+locke openbao get app/registry --profile internal --field robot_secret
+```
+
+`LOCKE_OPENBAO_PROFILE` selects a profile for library calls
+(`OpenBaoClient.connect()`), or pass it explicitly:
+`OpenBaoClient.connect(profile="internal")`.
+
 ## Encrypted config format
 
 ```json
@@ -380,6 +425,9 @@ from PowerShell or cmd when an explicit Windows Hello gate is required.
 | `LOCKE_OPENBAO_TOKEN` | OpenBao token (falls back to `OPENBAO_TOKEN`/`VAULT_TOKEN`) |
 | `LOCKE_OPENBAO_MOUNT` | OpenBao KV mount name (default `secret`) |
 | `LOCKE_OPENBAO_KV_VERSION` | OpenBao KV engine version, `1` or `2` (default `2`) |
+| `LOCKE_OPENBAO_VIA_SSH` | SSH host that sends OpenBao requests (runs `curl` there) |
+| `LOCKE_OPENBAO_CA_FILE` | CA bundle path on the `LOCKE_OPENBAO_VIA_SSH` host |
+| `LOCKE_OPENBAO_PROFILE` | Profile from `[openbao_profiles.<name>]` in the settings file |
 
 ## Repository layout
 

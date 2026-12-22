@@ -49,7 +49,7 @@ def test_get_secret_reads_kv2_value(monkeypatch: pytest.MonkeyPatch) -> None:
         seen["headers"] = kwargs["headers"]
         return Response()
 
-    monkeypatch.setattr("locke.openbao.httpx.get", fake_get)
+    monkeypatch.setattr("locke.transport.httpx.get", fake_get)
     client = OpenBaoClient("https://bao.example", "tok", mount="kv")
 
     assert client.get_secret("stoz3n/llm/openai/api-key") == "secret"
@@ -63,7 +63,7 @@ def test_get_secret_404_raises_secret_not_found(
     class Response:
         status_code = 404
 
-    monkeypatch.setattr("locke.openbao.httpx.get", lambda *_a, **_k: Response())
+    monkeypatch.setattr("locke.transport.httpx.get", lambda *_a, **_k: Response())
     client = OpenBaoClient("https://bao.example", "tok")
 
     with pytest.raises(SecretNotFoundError):
@@ -83,7 +83,7 @@ def test_set_secret_writes_kv2_payload(monkeypatch: pytest.MonkeyPatch) -> None:
         seen["json"] = kwargs["json"]
         return Response()
 
-    monkeypatch.setattr("locke.openbao.httpx.post", fake_post)
+    monkeypatch.setattr("locke.transport.httpx.post", fake_post)
     client = OpenBaoClient("https://bao.example", "tok", mount="kv")
 
     assert client.set_secret("path/to/secret", "value") == "updated"
@@ -102,7 +102,7 @@ def test_secret_pair_uses_username_and_password(
         def json(self) -> dict:
             return {"data": {"data": {"username": "u", "password": "p"}}}
 
-    monkeypatch.setattr("locke.openbao.httpx.get", lambda *_a, **_k: Response())
+    monkeypatch.setattr("locke.transport.httpx.get", lambda *_a, **_k: Response())
     client = OpenBaoClient("https://bao.example", "tok")
 
     pair = client.get_secret_pair("login")
