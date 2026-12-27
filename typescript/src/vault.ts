@@ -8,8 +8,9 @@
  * server returns an encrypted symmetric key which must be decrypted locally
  * using the master key derived from the user's password. All cipher fields
  * (name, login password, notes, …) are then decrypted with that symmetric
- * key. Encrypted strings use the format `{type}.{iv}|{ct}|{mac}` where
- * type 2 = AES-256-CBC + HMAC-SHA256.
+ * key. V1 accounts use `2.iv|ct|mac` strings (AES-256-CBC + HMAC-SHA256);
+ * V2 accounts use `7.<COSE>` strings (XChaCha20-Poly1305), see
+ * ./bitwarden_crypto.ts.
  */
 
 import {
@@ -21,6 +22,7 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 
+import * as bwc from "./bitwarden_crypto.js";
 import { SecretNotFoundError, VaultAuthError } from "./errors.js";
 import { resolveCredential } from "./pipeline.js";
 
@@ -202,6 +204,23 @@ export function decryptSymmetricKey(
 }
 
 /**
+ * Unwrap the user key from the login response `Key` field.
+ *
+ * The wrapping is always type 2 under the stretched master key; the result
+ * is a V1 legacy key (64 bytes) or a V2 XChaCha20-Poly1305 COSE key.
+ */
+export function decryptUserKey(encryptedKey: string, masterKey: Buffer): bwc.SymmetricKey {
+  const kind = bwc.encType(encryptedKey);
+  if (kind !== bwc.ENC_TYPE_AES_CBC_HMAC) {
+    throw new bwc.UnsupportedEncryptionError(
+      `user key wrapped with encryption type ${kind} (expected 2)`,
+    );
+  }
+  const { encKey, macKey } = stretchMasterKey(masterKey);
+  return bwc.decryptKey(encryptedKey, bwc.legacyKey(encKey, macKey));
+}
+
+/**
  * Pre-hash master password the way Bitwarden expects.
  *
  * 1. PBKDF2-SHA256(password, lowercase(email), 600_000 iterations) → master key
@@ -221,14 +240,13 @@ export function hashPassword(password: string, email: string): string {
 }
 
 /** Decrypt an optional Bitwarden cipher field to a UTF-8 string. */
-function decryptCipherString(
+function decryptField(
   encString: string | null | undefined,
-  encKey: Buffer,
-  macKey: Buffer,
+  key: bwc.SymmetricKey,
 ): string | null {
   if (!encString) return null;
   try {
-    return decryptEncryptedString(encString, encKey, macKey).toString("utf8");
+    return bwc.decrypt(encString, key).toString("utf8");
   } catch {
     return null;
   }
@@ -237,6 +255,7 @@ function decryptCipherString(
 interface SyncData {
   ciphers?: Array<{
     id: string;
+    key?: string | null;
     name?: string;
     notes?: string;
     login?: {
@@ -258,8 +277,7 @@ export const CLIENT_HEADERS: Readonly<Record<string, string>> = {
 export class VaultClient {
   private baseUrl: string;
   private headers: Record<string, string>;
-  private encKey: Buffer;
-  private macKey: Buffer;
+  private userKey: bwc.SymmetricKey;
   // path -> plaintext value, populated on first sync().
   private secrets: Record<string, string> | null = null;
   // path -> {username, uri, notes}, populated on first sync().
@@ -274,13 +292,17 @@ export class VaultClient {
   constructor(
     baseUrl: string,
     accessToken: string,
-    encKey: Buffer,
-    macKey: Buffer,
+    key: Buffer | bwc.SymmetricKey,
+    macKey?: Buffer,
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     this.headers = { ...CLIENT_HEADERS, Authorization: `Bearer ${accessToken}` };
-    this.encKey = encKey;
-    this.macKey = macKey;
+    if (Buffer.isBuffer(key)) {
+      if (!macKey) throw new Error("macKey is required with a raw encKey");
+      this.userKey = bwc.legacyKey(key, macKey);
+    } else {
+      this.userKey = key;
+    }
   }
 
   /**
@@ -345,9 +367,9 @@ export class VaultClient {
     );
 
     const masterKey = makeMasterKey(password, username);
-    const [encKey, macKey] = decryptSymmetricKey(encryptedKey, masterKey);
+    const userKey = decryptUserKey(encryptedKey, masterKey);
 
-    return new VaultClient(baseUrl, token, encKey, macKey);
+    return new VaultClient(baseUrl, token, userKey);
   }
 
   /**
@@ -422,12 +444,29 @@ export class VaultClient {
   /** Encrypt a plaintext string using this client's symmetric key. */
   private encrypt(plaintext: string | null | undefined): string | null {
     if (!plaintext) return null;
-    return encryptString(plaintext, this.encKey, this.macKey);
+    return bwc.encryptText(plaintext, this.userKey);
   }
 
-  /** Decrypt a Bitwarden encrypted field using this client's symmetric key. */
-  private decrypt(encString: string | null | undefined): string | null {
-    return decryptCipherString(encString, this.encKey, this.macKey);
+  /** Decrypt a field with `key` (an item key) or this client's user key. */
+  private decrypt(
+    encString: string | null | undefined,
+    key?: bwc.SymmetricKey,
+  ): string | null {
+    return decryptField(encString, key ?? this.userKey);
+  }
+
+  /**
+   * Return the key a cipher's fields are encrypted with: its own item key
+   * (wrapped by the user key) when set, else the user key. Returns null
+   * when the item key cannot be unwrapped.
+   */
+  private itemKey(wrapped: string | null | undefined): bwc.SymmetricKey | null {
+    if (!wrapped) return this.userKey;
+    try {
+      return bwc.decryptKey(wrapped, this.userKey);
+    } catch {
+      return null;
+    }
   }
 
   /** Return raw `/api/sync` data from Vaultwarden. */
@@ -465,18 +504,20 @@ export class VaultClient {
     const values: Record<string, string> = {};
     const metadata: Record<string, CipherMetadata> = {};
     for (const cipher of data.ciphers ?? []) {
-      const name = this.decrypt(cipher.name);
+      const itemKey = this.itemKey(cipher.key);
+      if (itemKey === null) continue;
+      const name = this.decrypt(cipher.name, itemKey);
       if (!name) continue;
       names[name] = cipher.id;
       const login = cipher.login ?? {};
-      const username = this.decrypt(login.username);
+      const username = this.decrypt(login.username, itemKey);
       let uri: string | null = null;
       const uris = login.uris ?? [];
       if (uris.length > 0) {
-        uri = this.decrypt(uris[0]?.uri);
+        uri = this.decrypt(uris[0]?.uri, itemKey);
       }
-      const notes = this.decrypt(cipher.notes);
-      const value = this.decrypt(login.password) ?? notes;
+      const notes = this.decrypt(cipher.notes, itemKey);
+      const value = this.decrypt(login.password, itemKey) ?? notes;
       if (value !== null) {
         if (isPlaceholder(value)) {
           console.warn(`Vault secret ${name} is still a placeholder`);
