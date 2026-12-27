@@ -35,6 +35,15 @@ VAULT_URL_VAR = "LOCKE_VAULT_URL"
 VAULT_USERNAME_VAR = "LOCKE_VAULT_USERNAME"
 VAULT_PASSWORD_CREDENTIAL = "LOCKE_VAULT_PASSWORD"
 
+# Vaultwarden 1.38+ rejects logins without a client version header
+# ("version_header_missing"). Identify as the Bitwarden CLI.
+BITWARDEN_CLIENT_NAME = "cli"
+BITWARDEN_CLIENT_VERSION = "2026.12.0"
+CLIENT_HEADERS = {
+    "Bitwarden-Client-Name": BITWARDEN_CLIENT_NAME,
+    "Bitwarden-Client-Version": BITWARDEN_CLIENT_VERSION,
+}
+
 # Locke-owned placeholder convention for intentionally unfilled vault secrets.
 PLACEHOLDER_VALUE = "FILL_ME"
 PLACEHOLDER_VALUES = frozenset({PLACEHOLDER_VALUE})
@@ -194,6 +203,19 @@ def _decrypt_cipher_string(enc_string: str | None, enc_key: bytes, mac_key: byte
         return None
 
 
+def _server_error(response: httpx.Response) -> str | None:
+    """Return the OAuth ``error`` code from a failed identity response, if any."""
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    error = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(error, str):
+        return None
+    description = data.get("error_description")
+    return f"{error} ({description})" if isinstance(description, str) and description else error
+
+
 def _unset_message(var_name: str, settings_key: str) -> str:
     """Explain every place the setting could have come from, and how to fix it."""
     return (
@@ -214,7 +236,7 @@ class VaultClient:
         mac_key: bytes,
     ) -> None:
         self._base_url = base_url.rstrip("/")
-        self._headers = {"Authorization": f"Bearer {access_token}"}
+        self._headers = {**CLIENT_HEADERS, "Authorization": f"Bearer {access_token}"}
         self._enc_key = enc_key
         self._mac_key = mac_key
         # path -> plaintext value, populated on first sync().
@@ -333,7 +355,10 @@ class VaultClient:
                     "deviceIdentifier": "locke-client",
                     "deviceName": "locke",
                 },
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                headers={
+                    **CLIENT_HEADERS,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
                 timeout=30,
             )
             response.raise_for_status()
@@ -358,7 +383,10 @@ class VaultClient:
             ) from exc
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            if status == 400:
+            server_error = _server_error(exc.response)
+            if status == 400 and server_error and not server_error.startswith("invalid_grant"):
+                detail = f"rejected by server: {server_error}"
+            elif status == 400:
                 detail = "invalid credentials (wrong username or password)"
             elif status == 401:
                 detail = "unauthorized (bad password or expired token)"

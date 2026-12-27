@@ -22,6 +22,11 @@ use sha2::Sha256;
 use crate::errors::LockeError;
 use crate::pipeline;
 
+/// Vaultwarden 1.38+ rejects logins without a client version header
+/// (`version_header_missing`). Identify as the Bitwarden CLI.
+const BITWARDEN_CLIENT_NAME: &str = "cli";
+const BITWARDEN_CLIENT_VERSION: &str = "2026.12.0";
+
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type HmacSha256 = Hmac<Sha256>;
@@ -343,6 +348,8 @@ impl VaultClient {
         let response = client
             .post(&identity_url)
             .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
             .form(&[
                 ("grant_type", "password"),
                 ("username", username),
@@ -424,6 +431,8 @@ impl VaultClient {
         let response = client
             .get(format!("{}/api/sync", self.base_url))
             .header("Authorization", format!("Bearer {}", self.access_token))
+            .header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
             .send()
             .map_err(|e| LockeError::VaultAuth {
                 vault_url: self.base_url.clone(),
@@ -602,6 +611,8 @@ impl VaultClient {
         let response = client
             .post(format!("{}/api/folders", self.base_url))
             .header("Authorization", format!("Bearer {}", self.access_token))
+            .header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
             .json(&serde_json::json!({ "name": self.encrypt(Some(folder_name)) }))
             .send()
             .map_err(|e| LockeError::VaultAuth {
@@ -730,6 +741,10 @@ impl VaultClient {
             let resp = client
                 .put(format!("{}/api/ciphers/{cipher_id}", self.base_url))
                 .header("Authorization", format!("Bearer {}", self.access_token))
+                .header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+                .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
+            .header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
                 .json(&payload)
                 .send()
                 .map_err(|e| LockeError::VaultAuth {
@@ -743,6 +758,10 @@ impl VaultClient {
             let resp = client
                 .post(format!("{}/api/ciphers", self.base_url))
                 .header("Authorization", format!("Bearer {}", self.access_token))
+                .header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+                .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
+            .header("Bitwarden-Client-Name", BITWARDEN_CLIENT_NAME)
+            .header("Bitwarden-Client-Version", BITWARDEN_CLIENT_VERSION)
                 .json(&payload)
                 .send()
                 .map_err(|e| LockeError::VaultAuth {
