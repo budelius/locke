@@ -8,8 +8,9 @@ Bitwarden encrypts all vault data client-side.  After authentication the
 server returns an encrypted symmetric key which must be decrypted locally
 using the master key derived from the user's password.  All cipher fields
 (name, login password, notes, …) are then decrypted with that symmetric
-key.  Encrypted strings use the format ``{type}.{iv}|{ct}|{mac}`` where
-type 2 = AES-256-CBC + HMAC-SHA256.
+key.  Two account generations exist: V1 accounts use ``2.iv|ct|mac``
+strings (AES-256-CBC + HMAC-SHA256) and V2 accounts use ``7.<COSE>``
+strings (XChaCha20-Poly1305); see :mod:`locke.bitwarden_crypto`.
 """
 
 import base64
@@ -20,9 +21,8 @@ import os
 from typing import NamedTuple
 
 import httpx
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.padding import PKCS7
 
+from locke import bitwarden_crypto as bwc
 from locke.env import is_production
 from locke.errors import SecretNotFoundError, VaultAuthError
 from locke.pipeline import _resolve_from_dotenv, resolve_credential
@@ -113,91 +113,55 @@ def _encrypt_string(plaintext: str, enc_key: bytes, mac_key: bytes) -> str:
     Type 2 = AES-256-CBC + HMAC-SHA256.  This is the inverse of
     :func:`_decrypt_encrypted_string`.
     """
-    data = plaintext.encode("utf-8")
-
-    # PKCS7 pad
-    padder = PKCS7(128).padder()
-    padded = padder.update(data) + padder.finalize()
-
-    # Random 16-byte IV
-    iv = os.urandom(16)
-
-    # AES-256-CBC encrypt
-    cipher = Cipher(algorithms.AES(enc_key), modes.CBC(iv))
-    encryptor = cipher.encryptor()
-    ct = encryptor.update(padded) + encryptor.finalize()
-
-    # HMAC-SHA256(mac_key, iv + ct)
-    mac = hmac_mod.new(mac_key, iv + ct, hashlib.sha256).digest()
-
-    return "2.{}|{}|{}".format(
-        base64.b64encode(iv).decode("ascii"),
-        base64.b64encode(ct).decode("ascii"),
-        base64.b64encode(mac).decode("ascii"),
-    )
+    return bwc.encrypt_type2(plaintext.encode("utf-8"), bwc.LegacyKey(enc_key, mac_key))
 
 
 def _decrypt_encrypted_string(enc_string: str, enc_key: bytes, mac_key: bytes) -> bytes:
-    """Decrypt a Bitwarden encrypted string (``2.iv|ct|mac`` format).
-
-    Type 2 = AES-256-CBC + HMAC-SHA256.
-    """
+    """Decrypt a Bitwarden type 2 encrypted string (``2.iv|ct|mac`` format)."""
     if not enc_string:
         return b""
+    kind = bwc.enc_type(enc_string)
+    if kind != bwc.ENC_TYPE_AES_CBC_HMAC:
+        raise ValueError(f"unsupported encryption type {kind} (expected 2)")
+    return bwc.decrypt(enc_string, bwc.LegacyKey(enc_key, mac_key))
 
-    # Parse type prefix
-    parts = enc_string.split(".", 1)
-    if len(parts) != 2:
-        raise ValueError("invalid encrypted string format: no type prefix")
-    enc_type = int(parts[0])
-    if enc_type != 2:
-        raise ValueError(f"unsupported encryption type {enc_type} (expected 2)")
 
-    segments = parts[1].split("|")
-    if len(segments) != 3:
-        raise ValueError(f"expected 3 segments (iv|ct|mac), got {len(segments)}")
+def _decrypt_user_key(encrypted_key: str, master_key: bytes) -> bwc.SymmetricKey:
+    """Unwrap the user key from the login response ``Key`` field.
 
-    iv = base64.b64decode(segments[0])
-    ct = base64.b64decode(segments[1])
-    mac = base64.b64decode(segments[2])
-
-    # Verify HMAC-SHA256(mac_key, iv + ct)
-    expected_mac = hmac_mod.new(mac_key, iv + ct, hashlib.sha256).digest()
-    if not hmac_mod.compare_digest(mac, expected_mac):
-        raise ValueError("HMAC verification failed")
-
-    # Decrypt AES-256-CBC
-    cipher = Cipher(algorithms.AES(enc_key), modes.CBC(iv))
-    decryptor = cipher.decryptor()
-    padded = decryptor.update(ct) + decryptor.finalize()
-
-    # Remove PKCS7 padding
-    unpadder = PKCS7(128).unpadder()
-    return unpadder.update(padded) + unpadder.finalize()
+    The wrapping is always type 2 under the stretched master key. The result
+    is a V1 :class:`~locke.bitwarden_crypto.LegacyKey` (64 bytes) or a V2
+    :class:`~locke.bitwarden_crypto.XChaCha20Poly1305Key` (padded COSE key).
+    """
+    stretched_enc, stretched_mac = _stretch_master_key(master_key)
+    if bwc.enc_type(encrypted_key) != bwc.ENC_TYPE_AES_CBC_HMAC:
+        raise bwc.UnsupportedEncryptionError(
+            f"user key wrapped with encryption type {bwc.enc_type(encrypted_key)}"
+            " (expected 2)"
+        )
+    return bwc.decrypt_key(encrypted_key, bwc.LegacyKey(stretched_enc, stretched_mac))
 
 
 def _decrypt_symmetric_key(
     encrypted_key: str, master_key: bytes,
 ) -> tuple[bytes, bytes]:
-    """Decrypt the user's symmetric key from the login response ``Key`` field.
+    """Decrypt a V1 user key from the login response ``Key`` field.
 
-    Returns ``(enc_key, mac_key)`` — the 64-byte symmetric key split in half.
+    Returns ``(enc_key, mac_key)``. Kept for callers of the V1-only API; use
+    :func:`_decrypt_user_key` to also accept V2 accounts.
     """
-    stretched_enc, stretched_mac = _stretch_master_key(master_key)
-    raw = _decrypt_encrypted_string(encrypted_key, stretched_enc, stretched_mac)
-    if len(raw) != 64:
-        raise ValueError(
-            f"decrypted symmetric key is {len(raw)} bytes (expected 64)"
-        )
-    return raw[:32], raw[32:]
+    key = _decrypt_user_key(encrypted_key, master_key)
+    if not isinstance(key, bwc.LegacyKey):
+        raise ValueError("user key is a V2 (XChaCha20-Poly1305) key, not 64 bytes")  # noqa: TRY004 -- malformed server data, not a caller type error
+    return key.enc_key, key.mac_key
 
 
-def _decrypt_cipher_string(enc_string: str | None, enc_key: bytes, mac_key: bytes) -> str | None:
+def _decrypt_field(enc_string: str | None, key: bwc.SymmetricKey) -> str | None:
     """Decrypt an optional Bitwarden cipher field to a UTF-8 string."""
     if not enc_string:
         return None
     try:
-        return _decrypt_encrypted_string(enc_string, enc_key, mac_key).decode("utf-8")
+        return bwc.decrypt(enc_string, key).decode("utf-8")
     except Exception as exc:  # noqa: BLE001 -- server-supplied ciphertext, any codec error is "undecryptable"
         logger.debug("Failed to decrypt cipher field: %s", exc)
         return None
@@ -216,6 +180,11 @@ def _server_error(response: httpx.Response) -> str | None:
     return f"{error} ({description})" if isinstance(description, str) and description else error
 
 
+def _decrypt_cipher_string(enc_string: str | None, enc_key: bytes, mac_key: bytes) -> str | None:
+    """Decrypt an optional type 2 cipher field to a UTF-8 string."""
+    return _decrypt_field(enc_string, bwc.LegacyKey(enc_key, mac_key))
+
+
 def _unset_message(var_name: str, settings_key: str) -> str:
     """Explain every place the setting could have come from, and how to fix it."""
     return (
@@ -232,13 +201,23 @@ class VaultClient:
         self,
         base_url: str,
         access_token: str,
-        enc_key: bytes,
-        mac_key: bytes,
+        enc_key: bytes | None = None,
+        mac_key: bytes | None = None,
+        *,
+        user_key: bwc.SymmetricKey | None = None,
     ) -> None:
+        """Create a client from a decrypted user key.
+
+        Pass either *enc_key* + *mac_key* (a V1 account) or *user_key* (any
+        account generation, as returned by :func:`_decrypt_user_key`).
+        """
+        if user_key is None:
+            if enc_key is None or mac_key is None:
+                raise ValueError("pass enc_key and mac_key, or user_key")
+            user_key = bwc.LegacyKey(enc_key, mac_key)
         self._base_url = base_url.rstrip("/")
         self._headers = {**CLIENT_HEADERS, "Authorization": f"Bearer {access_token}"}
-        self._enc_key = enc_key
-        self._mac_key = mac_key
+        self._user_key = user_key
         # path -> plaintext value, populated on first sync().
         self._secrets: dict[str, str] | None = None
         # path -> {"username", "uri", "notes"}, populated on first sync().
@@ -308,9 +287,9 @@ class VaultClient:
 
         # Derive master key and decrypt the symmetric key
         master_key = _make_master_key(password, username)
-        enc_key, mac_key = _decrypt_symmetric_key(encrypted_key, master_key)
+        user_key = _decrypt_user_key(encrypted_key, master_key)
 
-        return cls(base_url, token, enc_key, mac_key)
+        return cls(base_url, token, user_key=user_key)
 
     @staticmethod
     def _hash_password(password: str, email: str) -> str:
@@ -401,18 +380,37 @@ class VaultClient:
             ) from exc
 
     def _encrypt(self, plaintext: str | None) -> str | None:
-        """Encrypt a plaintext string using this client's symmetric key.
+        """Encrypt a plaintext string using this client's user key.
 
-        Returns a ``2.iv|ct|mac`` Bitwarden encrypted string, or *None*
-        if *plaintext* is ``None`` or empty.
+        Returns a ``2.iv|ct|mac`` string for a V1 account, a ``7.<COSE>``
+        string for a V2 account, or *None* if *plaintext* is empty.
         """
         if not plaintext:
             return None
-        return _encrypt_string(plaintext, self._enc_key, self._mac_key)
+        return bwc.encrypt_text(plaintext, self._user_key)
 
-    def _decrypt(self, enc_string: str | None) -> str | None:
-        """Decrypt a Bitwarden encrypted field using this client's symmetric key."""
-        return _decrypt_cipher_string(enc_string, self._enc_key, self._mac_key)
+    def _decrypt(
+        self, enc_string: str | None, key: bwc.SymmetricKey | None = None,
+    ) -> str | None:
+        """Decrypt a field with *key* (an item key) or this client's user key."""
+        return _decrypt_field(enc_string, key or self._user_key)
+
+    def _item_key(self, cipher: dict) -> bwc.SymmetricKey | None:
+        """Return the key a cipher's fields are encrypted with.
+
+        Ciphers with their own item key (``key`` set by Bitwarden clients
+        with cipher-key encryption) are encrypted with that key, which is
+        itself wrapped by the user key. Returns *None* when the item key is
+        present but cannot be unwrapped.
+        """
+        wrapped = cipher.get("key")
+        if not wrapped:
+            return self._user_key
+        try:
+            return bwc.decrypt_key(wrapped, self._user_key)
+        except Exception as exc:  # noqa: BLE001 -- server-supplied ciphertext, any codec error is "undecryptable"
+            logger.debug("Failed to decrypt cipher item key: %s", exc)
+            return None
 
     def _sync_data(self) -> dict:
         """Return raw ``/api/sync`` data from Vaultwarden."""
@@ -442,18 +440,21 @@ class VaultClient:
         values: dict[str, str] = {}
         metadata: dict[str, dict[str, str | None]] = {}
         for cipher in sync_data.get("ciphers", []):
-            name = self._decrypt(cipher.get("name"))
+            item_key = self._item_key(cipher)
+            if item_key is None:
+                continue
+            name = self._decrypt(cipher.get("name"), item_key)
             if not name:
                 continue
             names[name] = cipher["id"]
             login = cipher.get("login") or {}
-            username = self._decrypt(login.get("username"))
+            username = self._decrypt(login.get("username"), item_key)
             uri = None
             uris = login.get("uris") or []
             if uris:
-                uri = self._decrypt(uris[0].get("uri"))
-            notes = self._decrypt(cipher.get("notes"))
-            value = self._decrypt(login.get("password")) or notes
+                uri = self._decrypt(uris[0].get("uri"), item_key)
+            notes = self._decrypt(cipher.get("notes"), item_key)
+            value = self._decrypt(login.get("password"), item_key) or notes
             if value is not None:
                 if is_placeholder(value):
                     logger.warning("Vault secret %s is still a placeholder", name)
