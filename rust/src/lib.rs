@@ -1,5 +1,6 @@
 //! Locke — Unified credentials framework.
 
+pub mod bitwarden_crypto;
 pub mod crypto;
 pub mod env;
 pub mod errors;
