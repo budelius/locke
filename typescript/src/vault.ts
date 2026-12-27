@@ -248,6 +248,12 @@ interface SyncData {
   folders?: Array<{ id: string; name?: string }>;
 }
 
+/** Vaultwarden 1.38+ rejects logins without a client version header. */
+export const CLIENT_HEADERS: Readonly<Record<string, string>> = {
+  "Bitwarden-Client-Name": "cli",
+  "Bitwarden-Client-Version": "2026.12.0",
+};
+
 /** Bitwarden-compatible API client for Vaultwarden. */
 export class VaultClient {
   private baseUrl: string;
@@ -272,7 +278,7 @@ export class VaultClient {
     macKey: Buffer,
   ) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.headers = { Authorization: `Bearer ${accessToken}` };
+    this.headers = { ...CLIENT_HEADERS, Authorization: `Bearer ${accessToken}` };
     this.encKey = encKey;
     this.macKey = macKey;
   }
@@ -373,7 +379,7 @@ export class VaultClient {
     try {
       response = await fetch(identityUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers: { ...CLIENT_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
         body: body.toString(),
       });
     } catch (exc) {

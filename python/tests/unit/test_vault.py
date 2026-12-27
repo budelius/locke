@@ -191,3 +191,57 @@ def test_connection_setting_ignores_dotenv_in_production(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCKE_ENV", "production")
 
     assert VaultClient._connection_setting("LOCKE_VAULT_URL") is None
+
+
+def test_authenticate_sends_bitwarden_client_version(monkeypatch):
+    import httpx
+
+    from locke.vault import CLIENT_HEADERS
+
+    seen = {}
+
+    def post(url, **kwargs):
+        seen["url"] = url
+        seen["headers"] = kwargs["headers"]
+        return httpx.Response(
+            200,
+            json={"access_token": "t", "Key": "2.k"},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr("locke.vault.httpx.post", post)
+    monkeypatch.setattr(VaultClient, "_hash_password", staticmethod(lambda p, e: "h"))
+
+    assert VaultClient._authenticate("https://vault.example", "u@x", "pw") == ("t", "2.k")
+    assert seen["url"] == "https://vault.example/identity/connect/token"
+    # Vaultwarden 1.38+ refuses logins without this header.
+    assert seen["headers"]["Bitwarden-Client-Version"] == CLIENT_HEADERS["Bitwarden-Client-Version"]
+    assert seen["headers"]["Bitwarden-Client-Name"] == "cli"
+
+    client = VaultClient("https://vault.example", "token", b"e" * 32, b"m" * 32)
+    assert client._headers["Bitwarden-Client-Version"] == CLIENT_HEADERS["Bitwarden-Client-Version"]
+    assert client._headers["Authorization"] == "Bearer token"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"error": "invalid_grant", "error_description": "Username or password is incorrect"},
+         "invalid credentials"),
+        ({"error": "version_header_missing", "error_description": "No client version header"},
+         "rejected by server: version_header_missing (No client version header)"),
+    ],
+)
+def test_authenticate_reports_the_server_error_code(monkeypatch, body, expected):
+    import httpx
+
+    from locke.errors import VaultAuthError
+
+    def post(url, **kwargs):
+        return httpx.Response(400, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr("locke.vault.httpx.post", post)
+    monkeypatch.setattr(VaultClient, "_hash_password", staticmethod(lambda p, e: "h"))
+
+    with pytest.raises(VaultAuthError, match=expected.replace("(", r"\(").replace(")", r"\)")):
+        VaultClient._authenticate("https://vault.example", "u@x", "pw")
