@@ -7,6 +7,14 @@ across the Python, TypeScript, and Rust packages.
 
 ### Added
 
+- Vaultwarden: Bitwarden V2 account encryption (Python, TypeScript, Rust).
+  Accounts whose user key is an XChaCha20-Poly1305 COSE key (registered on, or
+  upgraded by clients against, Vaultwarden 1.38+) now log in, read `7.` (COSE
+  Encrypt0) fields and write new secrets in the same format. Ciphers with their
+  own item key are decrypted with that key. V1 accounts are unchanged. Shared
+  vectors in `test-vectors/bitwarden-v2.json` (upstream KATs from
+  bitwarden/sdk-internal and draft-irtf-cfrg-xchacha-03). Rust adds the
+  `chacha20poly1305` crate; Python and TypeScript need no new dependency.
 - Python 1Password Login writes accept an optional `otp` (`otpauth://totp/` URL),
   stored as a native one-time-password field so 1Password generates codes. Every
   write replaces all fields, so callers must pass `otp` on each write to keep it.
