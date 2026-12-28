@@ -167,6 +167,24 @@ class OpenBaoClient:
             transport=transport,
         )
 
+    def lookup_self(self) -> dict[str, Any]:
+        """Return metadata about the current token (never the token itself)."""
+        response = self.transport.request(
+            "GET",
+            f"{self.addr}/v1/auth/token/lookup-self",
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        if response.status_code in {401, 403}:
+            raise VaultAuthError(
+                self.addr, f"OpenBao rejected the token ({response.status_code})"
+            )
+        response.raise_for_status()
+        data = dict(response.json().get("data") or {})
+        for secret_key in ("id", "accessor"):
+            data.pop(secret_key, None)
+        return data
+
     def read_data(self, path: str) -> dict[str, Any]:
         """Return every field stored at ``path``."""
         return dict(self._read(path))
@@ -310,6 +328,27 @@ class OpenBaoClient:
             else:
                 paths.append(child)
         return paths
+
+
+def profile_token_keystore(name: str) -> str:
+    """Return the OS keystore entry name a profile reads its token from."""
+    from locke.settings import load_table
+
+    profiles = load_table("openbao_profiles")
+    raw = profiles.get(name)
+    if not isinstance(raw, dict):
+        known = ", ".join(sorted(profiles)) or "none"
+        raise VaultAuthError(
+            "openbao", f"OpenBao profile '{name}' not found (known: {known})"
+        )
+    entry = str(raw.get("token_keystore") or "")
+    if not entry:
+        raise VaultAuthError(
+            str(raw.get("addr", "openbao")),
+            f"OpenBao profile '{name}' has no token_keystore; add e.g. "
+            f'token_keystore = "{name.upper().replace("-", "_")}_OPENBAO_TOKEN"',
+        )
+    return entry
 
 
 def _first_env(*names: str) -> str:

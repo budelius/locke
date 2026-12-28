@@ -361,6 +361,16 @@ token_keystore = "INTERNAL_BAO_TOKEN"  # locke keystore set INTERNAL_BAO_TOKEN -
 locke openbao get app/registry --profile internal --field robot_secret
 ```
 
+Store or rotate a profile's token without it ever appearing on screen or in
+argv; it is checked with `auth/token/lookup-self` before it is saved:
+
+```bash
+locke openbao token set --profile internal --from-onepassword "Internal OpenBao" --op-vault Ops
+op read "op://Ops/Internal OpenBao/password" | locke openbao token set --profile internal
+locke openbao token status --profile internal   # display name, policies, expiry
+locke openbao token clear --profile internal
+```
+
 `LOCKE_OPENBAO_PROFILE` selects a profile for library calls
 (`OpenBaoClient.connect()`), or pass it explicitly:
 `OpenBaoClient.connect(profile="internal")`.
