@@ -412,6 +412,47 @@ class VaultClient:
             logger.debug("Failed to decrypt cipher item key: %s", exc)
             return None
 
+    def _cipher_fields(
+        self, cipher: dict, item_key: bwc.SymmetricKey,
+    ) -> tuple[str, str | None, str | None, str | None, str | None] | None:
+        """Return ``(name, username, password, uri, notes)`` for a cipher.
+
+        Reads either the per-field encrypted form or a sealed blob in
+        ``cipher.data`` (written by current Bitwarden clients). Returns
+        *None* when the name cannot be decrypted.
+        """
+        if bwc.is_cipher_blob(cipher.get("data")):
+            try:
+                content = bwc.open_cipher_blob(cipher["data"], item_key)
+            except Exception as exc:  # noqa: BLE001 -- server-supplied ciphertext, any codec error is "undecryptable"
+                logger.debug("Failed to open sealed cipher blob: %s", exc)
+                return None
+            name = content.get("name")
+            if not isinstance(name, str) or not name:
+                return None
+            type_data = content.get("typeData") or {}
+            is_login = type_data.get("type") == "login"
+            uris = (type_data.get("uris") or []) if is_login else []
+            return (
+                name,
+                type_data.get("username") if is_login else None,
+                type_data.get("password") if is_login else None,
+                uris[0].get("uri") if uris else None,
+                content.get("notes"),
+            )
+        name = self._decrypt(cipher.get("name"), item_key)
+        if not name:
+            return None
+        login = cipher.get("login") or {}
+        uris = login.get("uris") or []
+        return (
+            name,
+            self._decrypt(login.get("username"), item_key),
+            self._decrypt(login.get("password"), item_key),
+            self._decrypt(uris[0].get("uri"), item_key) if uris else None,
+            self._decrypt(cipher.get("notes"), item_key),
+        )
+
     def _sync_data(self) -> dict:
         """Return raw ``/api/sync`` data from Vaultwarden."""
         try:
@@ -443,18 +484,12 @@ class VaultClient:
             item_key = self._item_key(cipher)
             if item_key is None:
                 continue
-            name = self._decrypt(cipher.get("name"), item_key)
-            if not name:
+            fields = self._cipher_fields(cipher, item_key)
+            if fields is None:
                 continue
+            name, username, password, uri, notes = fields
             names[name] = cipher["id"]
-            login = cipher.get("login") or {}
-            username = self._decrypt(login.get("username"), item_key)
-            uri = None
-            uris = login.get("uris") or []
-            if uris:
-                uri = self._decrypt(uris[0].get("uri"), item_key)
-            notes = self._decrypt(cipher.get("notes"), item_key)
-            value = self._decrypt(login.get("password"), item_key) or notes
+            value = password or notes
             if value is not None:
                 if is_placeholder(value):
                     logger.warning("Vault secret %s is still a placeholder", name)
