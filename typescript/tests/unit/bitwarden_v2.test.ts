@@ -147,3 +147,119 @@ describe("VaultClient with a V2 account", () => {
     expect(bwc.decrypt(written.name, uk).toString("utf8")).toBe("proj/prod/new");
   });
 });
+
+const xaes = vectors.account_xaes;
+const xaesUserKey = () => bwc.xaesKey(hex(xaes.user_key), hex(xaes.user_key_id));
+
+describe("Bitwarden V2 crypto: XAES-256-GCM and sealed blobs", () => {
+  it.each(vectors.xaes256gcm_c2sp as any[])("XAES-256-GCM matches the C2SP vector", (v) => {
+    const ct = bwc.xaes256gcmEncrypt(hex(v.key), hex(v.nonce), hex(v.plaintext), hex(v.aad));
+    expect(ct.toString("hex")).toBe(v.ciphertext_and_tag);
+    expect(bwc.xaes256gcmDecrypt(hex(v.key), hex(v.nonce), ct, hex(v.aad)).toString("hex")).toBe(
+      v.plaintext,
+    );
+    expect(() => bwc.xaes256gcmDecrypt(hex(v.key), hex(v.nonce), ct, Buffer.from("x"))).toThrow();
+  });
+
+  it("opens the sdk-internal sealed cipher blob vector", () => {
+    const v = vectors.sdk_sealed_cipher_blob;
+    const wrappingKey = bwc.parseKeyBytes(Buffer.from(v.wrapping_key_b64, "base64"));
+    expect(bwc.isCipherBlob(v.data)).toBe(true);
+    const content = bwc.openCipherBlob(v.data, wrappingKey);
+    expect(content.name).toBe(v.name);
+    expect(content.notes).toBe(v.notes);
+    expect(content.typeData?.type).toBe(v.type);
+  });
+
+  it("unwraps the XAES user key, fields, folder and item key", async () => {
+    const masterKey = makeMasterKey(xaes.password, xaes.email, xaes.kdf_iterations);
+    expect(decryptUserKey(xaes.Key, masterKey)).toEqual(xaesUserKey());
+    const uk = xaesUserKey();
+    expect(bwc.decrypt(xaes.field.enc, uk).toString("utf8")).toBe(xaes.field.plaintext);
+    expect(bwc.decrypt(xaes.folder.enc, uk).toString("utf8")).toBe(xaes.folder.plaintext);
+    expect(bwc.decryptKey(xaes.item_key_enc, uk)).toEqual(
+      bwc.legacyKey(hex(xaes.item_enc_key), hex(xaes.item_mac_key)),
+    );
+  });
+
+  it.each(["blob_login", "blob_note"])("opens the generated %s", (name) => {
+    const v = xaes[name];
+    const item = bwc.decryptKey(xaes.item_key_enc, xaesUserKey());
+    const content = bwc.openCipherBlob(v.data, item);
+    expect(content.name).toBe(v.name);
+    expect(content.notes ?? null).toBe(v.notes);
+    expect(content.typeData?.username ?? null).toBe(v.username);
+    expect(content.typeData?.password ?? null).toBe(v.password);
+    expect(content.typeData?.uris?.[0]?.uri ?? null).toBe(v.uri);
+  });
+
+  it("rejects a wrong key, tampering, an unknown format and a foreign namespace", () => {
+    const v = xaes.blob_login;
+    const item = bwc.decryptKey(xaes.item_key_enc, xaesUserKey());
+    expect(() =>
+      bwc.openCipherBlob(v.data, bwc.legacyKey(Buffer.alloc(32, 1), Buffer.alloc(32, 2))),
+    ).toThrow();
+    const sealed = JSON.parse(v.data);
+    const raw = Buffer.from(sealed.envelope, "base64");
+    raw[raw.length - 1] ^= 1;
+    expect(() => bwc.openCipherBlob(JSON.stringify({ ...sealed, envelope: raw.toString("base64") }), item)).toThrow();
+    expect(() => bwc.openCipherBlob(JSON.stringify({ ...sealed, format_version: 2 }), item)).toThrow(
+      bwc.UnsupportedEncryptionError,
+    );
+    const cek = bwc.aesGcmKey(Buffer.alloc(32, 7), Buffer.alloc(16, 8));
+    const foreign = bwc.sealDataEnvelope(bwc.jsToCbor({ version: "1" }), cek, 99);
+    expect(() => bwc.openDataEnvelope(foreign, cek, bwc.DATA_ENVELOPE_VAULT_ITEM)).toThrow(/namespace/);
+  });
+
+  it("requires the COSE algorithm to match the key", () => {
+    const enc = bwc.encryptText("x", bwc.xchachaKey(Buffer.alloc(32, 1), Buffer.alloc(16, 2)));
+    expect(() => bwc.decrypt(enc, bwc.xaesKey(Buffer.alloc(32, 1), Buffer.alloc(16, 2)))).toThrow(
+      /does not match/,
+    );
+  });
+
+  it.each(["", "a", "x".repeat(32), "pässwörd ✓".repeat(20)])("round-trips XAES text %#", (text) => {
+    const enc = bwc.encryptText(text, xaesUserKey());
+    expect(bwc.decrypt(enc, xaesUserKey()).toString("utf8")).toBe(text);
+  });
+
+  it("decodes CBOR simple values and floats", () => {
+    expect(bwc.cborDecode(Buffer.from("83f4f5f6", "hex"))).toEqual([false, true, null]);
+    expect(bwc.cborDecode(Buffer.from("f93c00", "hex"))).toBe(1);
+    expect(bwc.cborToJs(bwc.cborDecode(bwc.cborEncode(bwc.jsToCbor({ a: null, b: true }))))).toEqual({
+      a: null,
+      b: true,
+    });
+  });
+});
+
+describe("VaultClient with a current-client V2 account", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("reads XAES field-level and sealed blob ciphers", async () => {
+    const uk = xaesUserKey();
+    const sync = {
+      ciphers: [
+        { id: "c1", type: 1, name: null, login: null, key: xaes.item_key_enc, data: xaes.blob_login.data },
+        { id: "c2", type: 2, name: null, login: null, key: xaes.item_key_enc, data: xaes.blob_note.data },
+        {
+          id: "c3",
+          type: 1,
+          name: bwc.encryptText("proj/prod/field", uk),
+          login: { password: xaes.field.enc },
+          data: '{"password":"ignored"}',
+        },
+      ],
+      folders: [{ id: "f1", name: xaes.folder.enc }],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(sync))),
+    );
+    const client = new VaultClient("https://vault.example", "token", uk);
+    expect(await client.getSecret(xaes.blob_login.name)).toBe(xaes.blob_login.password);
+    expect((await client.getSecretPair(xaes.blob_login.name)).username).toBe(xaes.blob_login.username);
+    expect(await client.getSecret(xaes.blob_note.name)).toBe(xaes.blob_note.notes);
+    expect(await client.getSecret("proj/prod/field")).toBe(xaes.field.plaintext);
+  });
+});
