@@ -256,13 +256,14 @@ interface SyncData {
   ciphers?: Array<{
     id: string;
     key?: string | null;
-    name?: string;
-    notes?: string;
+    name?: string | null;
+    notes?: string | null;
+    data?: string | null;
     login?: {
       username?: string;
       password?: string;
       uris?: Array<{ uri?: string; match?: unknown }>;
-    };
+    } | null;
   }>;
   folders?: Array<{ id: string; name?: string }>;
 }
@@ -496,6 +497,53 @@ export class VaultClient {
     return this.cipherIndexFn();
   }
 
+  /**
+   * Return a cipher's name, username, password, first URI and notes, read
+   * from either the per-field form or a sealed blob in `cipher.data`
+   * (written by current Bitwarden clients). Null when the name is unreadable.
+   */
+  private cipherFields(
+    cipher: NonNullable<SyncData["ciphers"]>[number],
+    itemKey: bwc.SymmetricKey,
+  ): {
+    name: string;
+    username: string | null;
+    password: string | null;
+    uri: string | null;
+    notes: string | null;
+  } | null {
+    if (bwc.isCipherBlob(cipher.data)) {
+      let content: bwc.CipherBlobContent;
+      try {
+        content = bwc.openCipherBlob(cipher.data, itemKey);
+      } catch {
+        return null;
+      }
+      if (typeof content.name !== "string" || !content.name) return null;
+      const typeData = content.typeData ?? {};
+      const isLogin = typeData.type === "login";
+      const uris = isLogin ? (typeData.uris ?? []) : [];
+      return {
+        name: content.name,
+        username: isLogin ? (typeData.username ?? null) : null,
+        password: isLogin ? (typeData.password ?? null) : null,
+        uri: uris[0]?.uri ?? null,
+        notes: content.notes ?? null,
+      };
+    }
+    const name = this.decrypt(cipher.name, itemKey);
+    if (!name) return null;
+    const login = cipher.login ?? {};
+    const uris = login.uris ?? [];
+    return {
+      name,
+      username: this.decrypt(login.username, itemKey),
+      password: this.decrypt(login.password, itemKey),
+      uri: uris.length > 0 ? this.decrypt(uris[0]?.uri, itemKey) : null,
+      notes: this.decrypt(cipher.notes, itemKey),
+    };
+  }
+
   /** Return decrypted lookup maps for ciphers and folders (live server). */
   private async cipherIndexLive(): Promise<CipherIndex> {
     const data = await this.syncData();
@@ -506,18 +554,11 @@ export class VaultClient {
     for (const cipher of data.ciphers ?? []) {
       const itemKey = this.itemKey(cipher.key);
       if (itemKey === null) continue;
-      const name = this.decrypt(cipher.name, itemKey);
-      if (!name) continue;
+      const fields = this.cipherFields(cipher, itemKey);
+      if (fields === null) continue;
+      const { name, username, password, uri, notes } = fields;
       names[name] = cipher.id;
-      const login = cipher.login ?? {};
-      const username = this.decrypt(login.username, itemKey);
-      let uri: string | null = null;
-      const uris = login.uris ?? [];
-      if (uris.length > 0) {
-        uri = this.decrypt(uris[0]?.uri, itemKey);
-      }
-      const notes = this.decrypt(cipher.notes, itemKey);
-      const value = this.decrypt(login.password, itemKey) ?? notes;
+      const value = password ?? notes;
       if (value !== null) {
         if (isPlaceholder(value)) {
           console.warn(`Vault secret ${name} is still a placeholder`);
