@@ -7,6 +7,19 @@ across the Python, TypeScript, and Rust packages.
 
 ### Added
 
+- Vaultwarden: Bitwarden V2 account encryption (Python, TypeScript, Rust).
+  Accounts whose user key is a COSE key (registered on, or upgraded by clients
+  against, Vaultwarden 1.38+) now log in, read `7.` (COSE Encrypt0) fields and
+  write new secrets in the same format. Both V2 key algorithms are supported:
+  XAES-256-GCM, which current clients create (web vault 2026.11), and
+  XChaCha20-Poly1305. Ciphers with their own item key are decrypted with that
+  key, and items stored as a sealed blob in `cipher.data` (a DataEnvelope, as
+  the bw CLI 2026.11 writes them) are read too. V1 accounts are unchanged.
+  Tested against a live Vaultwarden 1.38 V2 account in all three languages,
+  including writes read back by the official `bw` CLI. Shared vectors in
+  `test-vectors/bitwarden-v2.json` (upstream KATs from bitwarden/sdk-internal,
+  c2sp.org/XAES-256-GCM and draft-irtf-cfrg-xchacha-03). Rust adds the
+  `chacha20poly1305` crate; Python and TypeScript need no new dependency.
 - Python OpenBao: `--via-ssh HOST` / `LOCKE_OPENBAO_VIA_SSH` reaches servers that
   are only reachable through an SSH bastion without TCP forwarding. Each request
   runs as `curl` on the bastion; the request, token included, travels as a curl

@@ -10,6 +10,7 @@ Shared cross-language test vectors for Locke.
 | `flatten.json` | Config flattening to SCREAMING_SNAKE_CASE |
 | `pipeline.json` | Credential resolution pipeline priority |
 | `vault-cipher.json` | Bitwarden client-side crypto (PBKDF2 master key, HKDF stretch, AES-256-CBC+HMAC cipher strings, symmetric-key decryption) |
+| `bitwarden-v2.json` | Bitwarden V2 accounts: HChaCha20/XChaCha20-Poly1305, COSE_Encrypt0 (`7.` strings), padded COSE user keys, item keys. Not a `vectors` array: named sections, upstream KATs from bitwarden/sdk-internal and draft-irtf-cfrg-xchacha-03 |
 
 ## Format
 

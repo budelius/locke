@@ -7,8 +7,9 @@
 //! server returns an encrypted symmetric key which must be decrypted locally
 //! using the master key derived from the user's password. All cipher fields
 //! (name, login password, notes, …) are then decrypted with that symmetric
-//! key. Encrypted strings use the format `{type}.{iv}|{ct}|{mac}` where
-//! type 2 = AES-256-CBC + HMAC-SHA256.
+//! key. V1 accounts use `2.iv|ct|mac` strings (AES-256-CBC + HMAC-SHA256);
+//! V2 accounts use `7.<COSE>` strings (XChaCha20-Poly1305), see
+//! [`crate::bitwarden_crypto`].
 
 use std::collections::HashMap;
 
@@ -19,6 +20,7 @@ use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
 
+use crate::bitwarden_crypto::{self as bwc, SymmetricKey};
 use crate::errors::LockeError;
 use crate::pipeline;
 
@@ -116,6 +118,7 @@ fn hash_password(password: &str, email: &str) -> String {
 
 /// Encrypt a plaintext string into Bitwarden `2.iv|ct|mac` format.
 /// Type 2 = AES-256-CBC + HMAC-SHA256.
+#[cfg_attr(not(test), allow(dead_code))] // V1-only; kept for the vault-cipher.json vectors
 fn encrypt_string(plaintext: &str, enc_key: &[u8], mac_key: &[u8]) -> Result<String, LockeError> {
     let mut iv = [0u8; 16];
     getrandom::getrandom(&mut iv).map_err(|e| LockeError::VaultAuth {
@@ -144,6 +147,7 @@ fn encrypt_string(plaintext: &str, enc_key: &[u8], mac_key: &[u8]) -> Result<Str
 
 /// Decrypt a Bitwarden encrypted string (`2.iv|ct|mac` format).
 /// Type 2 = AES-256-CBC + HMAC-SHA256.
+#[cfg_attr(not(test), allow(dead_code))] // V1-only; kept for the vault-cipher.json vectors
 fn decrypt_encrypted_string(
     enc_string: &str,
     enc_key: &[u8],
@@ -205,6 +209,7 @@ fn decrypt_encrypted_string(
 
 /// Decrypt the user's symmetric key from the login response `Key` field.
 /// Returns `(enc_key, mac_key)` — the 64-byte symmetric key split in half.
+#[cfg_attr(not(test), allow(dead_code))] // V1-only; kept for the vault-cipher.json vectors
 fn decrypt_symmetric_key(
     encrypted_key: &str,
     master_key: &[u8],
@@ -220,18 +225,75 @@ fn decrypt_symmetric_key(
     Ok((raw[..32].to_vec(), raw[32..].to_vec()))
 }
 
-/// Decrypt an optional Bitwarden cipher field to a UTF-8 string. Returns `None`
-/// on empty input or any decode/decrypt failure (matching Python's behavior of
-/// logging and swallowing the error).
-fn decrypt_cipher_string(enc_string: Option<&str>, enc_key: &[u8], mac_key: &[u8]) -> Option<String> {
+struct CipherFields {
+    name: String,
+    username: Option<String>,
+    password: Option<String>,
+    uri: Option<String>,
+    notes: Option<String>,
+}
+
+/// Read a cipher's name, username, password, first URI and notes from either
+/// the per-field form or a sealed blob in `cipher.data` (written by current
+/// Bitwarden clients). `None` when the name cannot be decrypted.
+fn cipher_fields(cipher: &serde_json::Value, item_key: &SymmetricKey) -> Option<CipherFields> {
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    if bwc::is_cipher_blob(cipher["data"].as_str()) {
+        let content = bwc::open_cipher_blob(cipher["data"].as_str()?, item_key).ok()?;
+        let name = text(&content["name"]).filter(|n| !n.is_empty())?;
+        let type_data = &content["typeData"];
+        let is_login = type_data["type"].as_str() == Some("login");
+        let login_text = |field: &str| if is_login { text(&type_data[field]) } else { None };
+        return Some(CipherFields {
+            name,
+            username: login_text("username"),
+            password: login_text("password"),
+            uri: if is_login { type_data["uris"].get(0).and_then(|u| text(&u["uri"])) } else { None },
+            notes: text(&content["notes"]),
+        });
+    }
+    let dec = |v: &serde_json::Value| decrypt_field(v.as_str(), item_key);
+    let name = dec(&cipher["name"])?;
+    let login = &cipher["login"];
+    Some(CipherFields {
+        name,
+        username: dec(&login["username"]),
+        password: dec(&login["password"]),
+        uri: login["uris"]
+            .as_array()
+            .and_then(|uris| uris.first())
+            .and_then(|first| dec(&first["uri"])),
+        notes: dec(&cipher["notes"]),
+    })
+}
+
+/// Unwrap the user key from the login response `Key` field. The wrapping is
+/// always type 2 under the stretched master key; the result is a V1 legacy
+/// key (64 bytes) or a V2 XChaCha20-Poly1305 COSE key.
+fn decrypt_user_key(encrypted_key: &str, master_key: &[u8]) -> Result<SymmetricKey, LockeError> {
+    let err = |detail: String| LockeError::VaultAuth {
+        vault_url: "<decrypt>".to_string(),
+        detail,
+    };
+    match bwc::enc_type(encrypted_key) {
+        Ok(bwc::ENC_TYPE_AES_CBC_HMAC) => {}
+        Ok(other) => return Err(err(format!("user key wrapped with encryption type {other} (expected 2)"))),
+        Err(e) => return Err(err(e.to_string())),
+    }
+    let (enc_key, mac_key) = stretch_master_key(master_key);
+    bwc::decrypt_key(encrypted_key, &SymmetricKey::Legacy { enc_key, mac_key })
+        .map_err(|e| err(format!("cannot decrypt user key: {e}")))
+}
+
+/// Decrypt an optional cipher field with any key generation.
+fn decrypt_field(enc_string: Option<&str>, key: &SymmetricKey) -> Option<String> {
     let enc_string = enc_string?;
     if enc_string.is_empty() {
         return None;
     }
-    match decrypt_encrypted_string(enc_string, enc_key, mac_key) {
-        Ok(bytes) => String::from_utf8(bytes).ok(),
-        Err(_) => None,
-    }
+    bwc::decrypt(enc_string, key)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -261,8 +323,8 @@ struct CipherMetadata {
 pub struct VaultClient {
     base_url: String,
     access_token: String,
-    enc_key: Vec<u8>,
-    mac_key: Vec<u8>,
+    /// Decrypted user key (V1 legacy or V2 XChaCha20-Poly1305).
+    user_key: SymmetricKey,
     /// path -> plaintext value, populated on first sync().
     secrets: Option<HashMap<String, String>>,
     /// path -> metadata, populated on first sync().
@@ -321,13 +383,12 @@ impl VaultClient {
         let (access_token, encrypted_key) = Self::authenticate(&base_url, username, password)?;
 
         let master_key = make_master_key(password, username, KDF_ITERATIONS);
-        let (enc_key, mac_key) = decrypt_symmetric_key(&encrypted_key, &master_key)?;
+        let user_key = decrypt_user_key(&encrypted_key, &master_key)?;
 
         Ok(Self {
             base_url,
             access_token,
-            enc_key,
-            mac_key,
+            user_key,
             secrets: None,
             metadata: None,
         })
@@ -418,11 +479,21 @@ impl VaultClient {
         if plaintext.is_empty() {
             return None;
         }
-        encrypt_string(plaintext, &self.enc_key, &self.mac_key).ok()
+        bwc::encrypt_text(plaintext, &self.user_key).ok()
     }
 
     fn decrypt(&self, enc_string: Option<&str>) -> Option<String> {
-        decrypt_cipher_string(enc_string, &self.enc_key, &self.mac_key)
+        decrypt_field(enc_string, &self.user_key)
+    }
+
+    /// The key a cipher's fields are encrypted with: its own item key
+    /// (wrapped by the user key) when set, else the user key. `None` when the
+    /// item key cannot be unwrapped.
+    fn item_key(&self, wrapped: Option<&str>) -> Option<SymmetricKey> {
+        match wrapped {
+            Some(w) if !w.is_empty() => bwc::decrypt_key(w, &self.user_key).ok(),
+            _ => Some(self.user_key.clone()),
+        }
     }
 
     /// Return raw `/api/sync` data from Vaultwarden.
@@ -465,23 +536,17 @@ impl VaultClient {
 
         if let Some(ciphers) = sync_data["ciphers"].as_array() {
             for cipher in ciphers {
-                let name = match self.decrypt(cipher["name"].as_str()) {
-                    Some(n) => n,
-                    None => continue,
+                let Some(item_key) = self.item_key(cipher["key"].as_str()) else {
+                    continue;
                 };
+                let Some(fields) = cipher_fields(cipher, &item_key) else {
+                    continue;
+                };
+                let CipherFields { name, username, password, uri, notes } = fields;
                 if let Some(id) = cipher["id"].as_str() {
                     names.insert(name.clone(), id.to_string());
                 }
-                let login = &cipher["login"];
-                let username = self.decrypt(login["username"].as_str());
-                let uri = login["uris"]
-                    .as_array()
-                    .and_then(|uris| uris.first())
-                    .and_then(|first| self.decrypt(first["uri"].as_str()));
-                let notes = self.decrypt(cipher["notes"].as_str());
-                let value = self
-                    .decrypt(login["password"].as_str())
-                    .or_else(|| notes.clone());
+                let value = password.or_else(|| notes.clone());
                 if let Some(v) = value {
                     if is_placeholder(&v) {
                         eprintln!("WARNING: Vault secret {name} is still a placeholder");
@@ -879,8 +944,10 @@ mod tests {
         VaultClient {
             base_url: "http://localhost".to_string(),
             access_token: "test-token".to_string(),
-            enc_key: vec![0u8; 32],
-            mac_key: vec![0u8; 32],
+            user_key: SymmetricKey::Legacy {
+                enc_key: vec![0u8; 32],
+                mac_key: vec![0u8; 32],
+            },
             secrets: Some(secrets),
             metadata: Some(metadata),
         }
@@ -964,6 +1031,44 @@ mod tests {
     }
 
     #[test]
+    fn v2_user_key_unwraps_and_client_writes_type7() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("test-vectors")
+            .join("bitwarden-v2.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let a = &v["account"];
+        let master_key = make_master_key(
+            a["password"].as_str().unwrap(),
+            a["email"].as_str().unwrap(),
+            a["kdf_iterations"].as_u64().unwrap() as u32,
+        );
+        let user_key = decrypt_user_key(a["Key"].as_str().unwrap(), &master_key).unwrap();
+        assert_eq!(
+            user_key,
+            SymmetricKey::XChaCha20Poly1305 {
+                key: hex::decode(a["user_key"].as_str().unwrap()).unwrap(),
+                key_id: hex::decode(a["user_key_id"].as_str().unwrap()).unwrap(),
+            }
+        );
+        // The V1-only helper refuses a V2 key instead of misreading it.
+        assert!(decrypt_symmetric_key(a["Key"].as_str().unwrap(), &master_key).is_err());
+
+        let mut client = client_with_caches(HashMap::new(), HashMap::new());
+        client.user_key = user_key.clone();
+        let enc = client.encrypt(Some("fresh")).unwrap();
+        assert!(enc.starts_with("7."));
+        assert_eq!(client.decrypt(Some(&enc)).as_deref(), Some("fresh"));
+        let item = &a["item_key_cose"];
+        let item_key = client.item_key(item["enc"].as_str()).unwrap();
+        assert_eq!(
+            decrypt_field(item["field"].as_str(), &item_key).as_deref(),
+            item["plaintext"].as_str()
+        );
+    }
+
+    #[test]
     fn hash_password_is_deterministic() {
         let h1 = hash_password("correct horse battery staple", "User@Example.COM");
         let h2 = hash_password("correct horse battery staple", "user@example.com");
@@ -1016,5 +1121,51 @@ mod tests {
         assert!(is_placeholder("FILL_ME"));
         assert!(is_placeholder("  FILL_ME  "));
         assert!(!is_placeholder("real-value"));
+    }
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn cipher_fields_read_sealed_blobs_and_field_level_ciphers() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("test-vectors")
+            .join("bitwarden-v2.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let a = &v["account_xaes"];
+        let master_key = make_master_key(
+            a["password"].as_str().unwrap(),
+            a["email"].as_str().unwrap(),
+            a["kdf_iterations"].as_u64().unwrap() as u32,
+        );
+        let user_key = decrypt_user_key(a["Key"].as_str().unwrap(), &master_key).unwrap();
+        assert!(matches!(user_key, SymmetricKey::XAes256Gcm { .. }));
+        let item_key = bwc::decrypt_key(a["item_key_enc"].as_str().unwrap(), &user_key).unwrap();
+
+        let login = &a["blob_login"];
+        let cipher = serde_json::json!({"id": "c1", "type": 1, "name": null, "login": null,
+            "key": a["item_key_enc"], "data": login["data"]});
+        let f = cipher_fields(&cipher, &item_key).unwrap();
+        assert_eq!(f.name, login["name"].as_str().unwrap());
+        assert_eq!(f.username.as_deref(), login["username"].as_str());
+        assert_eq!(f.password.as_deref(), login["password"].as_str());
+        assert_eq!(f.uri.as_deref(), login["uri"].as_str());
+
+        let note = &a["blob_note"];
+        let cipher = serde_json::json!({"id": "c2", "type": 2, "data": note["data"]});
+        let f = cipher_fields(&cipher, &item_key).unwrap();
+        assert_eq!(f.notes.as_deref(), note["notes"].as_str());
+        assert!(f.password.is_none());
+
+        let cipher = serde_json::json!({"id": "c3", "name": bwc::encrypt_text("proj/x", &user_key).unwrap(),
+            "login": {"password": a["field"]["enc"]}, "data": "{\"password\":\"ignored\"}"});
+        let f = cipher_fields(&cipher, &user_key).unwrap();
+        assert_eq!(f.name, "proj/x");
+        assert_eq!(f.password.as_deref(), a["field"]["plaintext"].as_str());
     }
 }
