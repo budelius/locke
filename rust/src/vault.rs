@@ -225,6 +225,48 @@ fn decrypt_symmetric_key(
     Ok((raw[..32].to_vec(), raw[32..].to_vec()))
 }
 
+struct CipherFields {
+    name: String,
+    username: Option<String>,
+    password: Option<String>,
+    uri: Option<String>,
+    notes: Option<String>,
+}
+
+/// Read a cipher's name, username, password, first URI and notes from either
+/// the per-field form or a sealed blob in `cipher.data` (written by current
+/// Bitwarden clients). `None` when the name cannot be decrypted.
+fn cipher_fields(cipher: &serde_json::Value, item_key: &SymmetricKey) -> Option<CipherFields> {
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    if bwc::is_cipher_blob(cipher["data"].as_str()) {
+        let content = bwc::open_cipher_blob(cipher["data"].as_str()?, item_key).ok()?;
+        let name = text(&content["name"]).filter(|n| !n.is_empty())?;
+        let type_data = &content["typeData"];
+        let is_login = type_data["type"].as_str() == Some("login");
+        let login_text = |field: &str| if is_login { text(&type_data[field]) } else { None };
+        return Some(CipherFields {
+            name,
+            username: login_text("username"),
+            password: login_text("password"),
+            uri: if is_login { type_data["uris"].get(0).and_then(|u| text(&u["uri"])) } else { None },
+            notes: text(&content["notes"]),
+        });
+    }
+    let dec = |v: &serde_json::Value| decrypt_field(v.as_str(), item_key);
+    let name = dec(&cipher["name"])?;
+    let login = &cipher["login"];
+    Some(CipherFields {
+        name,
+        username: dec(&login["username"]),
+        password: dec(&login["password"]),
+        uri: login["uris"]
+            .as_array()
+            .and_then(|uris| uris.first())
+            .and_then(|first| dec(&first["uri"])),
+        notes: dec(&cipher["notes"]),
+    })
+}
+
 /// Unwrap the user key from the login response `Key` field. The wrapping is
 /// always type 2 under the stretched master key; the result is a V1 legacy
 /// key (64 bytes) or a V2 XChaCha20-Poly1305 COSE key.
@@ -497,22 +539,14 @@ impl VaultClient {
                 let Some(item_key) = self.item_key(cipher["key"].as_str()) else {
                     continue;
                 };
-                let dec = |v: &serde_json::Value| decrypt_field(v.as_str(), &item_key);
-                let name = match dec(&cipher["name"]) {
-                    Some(n) => n,
-                    None => continue,
+                let Some(fields) = cipher_fields(cipher, &item_key) else {
+                    continue;
                 };
+                let CipherFields { name, username, password, uri, notes } = fields;
                 if let Some(id) = cipher["id"].as_str() {
                     names.insert(name.clone(), id.to_string());
                 }
-                let login = &cipher["login"];
-                let username = dec(&login["username"]);
-                let uri = login["uris"]
-                    .as_array()
-                    .and_then(|uris| uris.first())
-                    .and_then(|first| dec(&first["uri"]));
-                let notes = dec(&cipher["notes"]);
-                let value = dec(&login["password"]).or_else(|| notes.clone());
+                let value = password.or_else(|| notes.clone());
                 if let Some(v) = value {
                     if is_placeholder(&v) {
                         eprintln!("WARNING: Vault secret {name} is still a placeholder");
@@ -1087,5 +1121,51 @@ mod tests {
         assert!(is_placeholder("FILL_ME"));
         assert!(is_placeholder("  FILL_ME  "));
         assert!(!is_placeholder("real-value"));
+    }
+}
+
+#[cfg(test)]
+mod blob_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn cipher_fields_read_sealed_blobs_and_field_level_ciphers() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("test-vectors")
+            .join("bitwarden-v2.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let a = &v["account_xaes"];
+        let master_key = make_master_key(
+            a["password"].as_str().unwrap(),
+            a["email"].as_str().unwrap(),
+            a["kdf_iterations"].as_u64().unwrap() as u32,
+        );
+        let user_key = decrypt_user_key(a["Key"].as_str().unwrap(), &master_key).unwrap();
+        assert!(matches!(user_key, SymmetricKey::XAes256Gcm { .. }));
+        let item_key = bwc::decrypt_key(a["item_key_enc"].as_str().unwrap(), &user_key).unwrap();
+
+        let login = &a["blob_login"];
+        let cipher = serde_json::json!({"id": "c1", "type": 1, "name": null, "login": null,
+            "key": a["item_key_enc"], "data": login["data"]});
+        let f = cipher_fields(&cipher, &item_key).unwrap();
+        assert_eq!(f.name, login["name"].as_str().unwrap());
+        assert_eq!(f.username.as_deref(), login["username"].as_str());
+        assert_eq!(f.password.as_deref(), login["password"].as_str());
+        assert_eq!(f.uri.as_deref(), login["uri"].as_str());
+
+        let note = &a["blob_note"];
+        let cipher = serde_json::json!({"id": "c2", "type": 2, "data": note["data"]});
+        let f = cipher_fields(&cipher, &item_key).unwrap();
+        assert_eq!(f.notes.as_deref(), note["notes"].as_str());
+        assert!(f.password.is_none());
+
+        let cipher = serde_json::json!({"id": "c3", "name": bwc::encrypt_text("proj/x", &user_key).unwrap(),
+            "login": {"password": a["field"]["enc"]}, "data": "{\"password\":\"ignored\"}"});
+        let f = cipher_fields(&cipher, &user_key).unwrap();
+        assert_eq!(f.name, "proj/x");
+        assert_eq!(f.password.as_deref(), a["field"]["plaintext"].as_str());
     }
 }
